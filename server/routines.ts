@@ -670,6 +670,7 @@ export class RoutineManager {
     const at = this.routines.findIndex((r) => r.id === id);
     if (at === -1) return false;
     const changedRuns: RoutineRun[] = [];
+    const deletedRuns: RoutineRun[] = [];
     let stopped: ReturnType<typeof cancelUnfinishedRuns> | undefined;
     this.commitMutation(() => {
       this.routines.splice(at, 1);
@@ -679,10 +680,20 @@ export class RoutineManager {
         changedRuns.push(run);
       }
       stopped = cancelUnfinishedRuns(this.runs, id, this.now(), "deleted");
+      // A deletion ends an in-flight run too: a user removing the schedule is not a request to keep its work alive.
+      for (const run of this.runs) {
+        if (run.routineId !== id || run.status !== "running") continue;
+        run.status = "cancelled";
+        if (run.target === "room-goal") run.goalStatus = "stopped";
+        run.attention = undefined;
+        run.finishedAt = this.now();
+        run.error = "The routine was deleted";
+        deletedRuns.push(run);
+      }
       if (request) this.rememberRoutineRequest(request, id, this.now());
     });
-    for (const run of [...stopped!.cancelled, ...changedRuns]) this.emitRun(run);
-    interruptRunTurns(stopped!.waited, this.options);
+    for (const run of [...stopped!.cancelled, ...changedRuns, ...deletedRuns]) this.emitRun(run);
+    interruptRunTurns([...stopped!.waited, ...deletedRuns], this.options);
     this.options.emit?.({ kind: "routine.deleted", routineId: id });
     return true;
   }
@@ -794,12 +805,12 @@ export class RoutineManager {
 
   /** Adds an outside event to its trigger's run that has not started yet, so a burst becomes one run. Null when there
    *  is no such run with the same conversation setting, or `merge` declines (the run is full). */
-  mergeIntoQueuedRun(webhookId: string, deliveryId: string, sameConversation: boolean, merge: (prompt: string) => string | null): { id: string } | null {
+  mergeIntoQueuedRun(webhookId: string, deliveryId: string, sameConversation: boolean, merge: (prompt: string, runOn: RoutineRunOn) => string | null): { id: string } | null {
     this.assertWritable();
     const existing = this.webhookRunReceipt(webhookId, deliveryId);
     if (existing) return existing;
     const run = this.runs.findLast((candidate) => candidate.webhookId === webhookId && candidate.status === "queued" && !candidate.threadId && (candidate.sameConversation === true) === sameConversation);
-    const merged = run?.prompt === undefined ? null : merge(run.prompt);
+    const merged = run?.prompt === undefined ? null : merge(run.prompt, run.runOn);
     if (!run || merged === null) return null;
     const before = run.prompt;
     this.commitEvent(run, deliveryId, () => { run.prompt = merged; }, () => { run.prompt = before; });
@@ -834,17 +845,29 @@ export class RoutineManager {
   }
 
   cancelQueuedWebhook(webhookId: string, message: string): void {
-    let changed = false;
-    for (const run of this.runs) {
-      if (run.webhookId !== webhookId || run.status !== "queued") continue;
+    this.assertWritable();
+    const previousRuns = this.runs.slice();
+    const changed = this.runs.filter(run => run.webhookId === webhookId && run.status === "queued").map(run => ({ run, previous: { ...run } }));
+    if (changed.length === 0) return;
+    const finishedAt = this.now();
+    for (const { run } of changed) {
       run.status = "cancelled";
       run.attention = undefined;
-      run.finishedAt = this.now();
+      run.finishedAt = finishedAt;
       run.error = message.slice(0, 500);
-      this.emitRun(run);
-      changed = true;
     }
-    if (changed) this.saveLater();
+    try { this.save(); }
+    catch (error) {
+      this.runs = previousRuns;
+      for (const { run, previous } of changed) {
+        Object.assign(run, previous);
+        for (const field of ["attention", "finishedAt", "error"] as const) {
+          if (!Object.hasOwn(previous, field)) delete run[field];
+        }
+      }
+      throw error;
+    }
+    for (const { run } of changed) this.emitRun(run);
   }
 
   async cancelRun(id: string, reason?: string): Promise<RoutineRun | null> {

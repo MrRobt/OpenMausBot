@@ -142,10 +142,21 @@ describe("outwardActions", () => {
     expect(outwardActions([call("Bash", true, { input: "echo hi" })])).toEqual([]);
   });
 
-  it("counts nothing that failed, and nothing but a bot's tool rows", () => {
+  it("preserves UNKNOWN when an outward operation returns an error after it may have written", () => {
+    const failed = call("GMAIL_SEND_EMAIL", false, { output: "HTTP 504: confirmation timed out" });
+    expect(outwardActions([failed])).toBeNull();
+    expect(turnEvidence([failed]).outward).toBeUndefined();
+    expect(outwardActions([call("Read", false)])).toEqual([]);
+  });
+
+  it("does not infer absence of an outward effect from a failed acknowledgement, or infer effects from text", () => {
     const user = { id: "u", role: "user", kind: "text", at: 1, text: "git push it" } as Message;
     const said = { id: "s", role: "bot", kind: "text", at: 1, text: "I ran GMAIL_SEND_EMAIL" } as Message;
-    expect(outwardActions([call("GMAIL_SEND_EMAIL", false), call("Bash", false, { input: "git push" }), user, said])).toEqual([]);
+    expect(outwardActions([call("GMAIL_SEND_EMAIL", false), user, said])).toBeNull();
+    expect(outwardActions([call("Bash", false, { input: "git push" }), user, said])).toBeNull();
+    expect(outwardActions([call("Bash", false, { input: "git status" }), user, said])).toEqual([]);
+    expect(turnEvidence([call("GMAIL_SEND_EMAIL", false)]).outward).toBeUndefined();
+    expect(outwardActions([user, said])).toEqual([]);
     expect(outwardActions([])).toEqual([]);
   });
 });
@@ -155,7 +166,13 @@ describe("turnEvidence", () => {
     const pending = row({ name: "GMAIL_SEND_EMAIL", itemId: "pending-fixture" });
     const confirmed = call("Read", true);
     expect(turnEvidence([pending, confirmed])).toEqual({ toolCalls: 2, okToolCalls: 1, errors: [] });
-    expect(outwardActions([pending])).toEqual(["GMAIL_SEND_EMAIL"]);
+    expect(outwardActions([pending])).toBeNull();
+    expect(outwardActions([pending, call("GMAIL_SEND_EMAIL", true)])).toBeNull();
+    expect(outwardActions([row({ name: "Bash", input: "git push origin release", itemId: "pending-shell" })])).toBeNull();
+    expect(outwardActions([row({ name: "Read", itemId: "pending-read" })])).toEqual([]);
+    const withoutIdentity = row({ name: "GMAIL_SEND_EMAIL", ok: true });
+    expect(outwardActions([withoutIdentity])).toBeNull();
+    expect(turnEvidence([withoutIdentity])).toEqual({ toolCalls: 0, okToolCalls: 0, errors: [] });
   });
 
   it("counts ok tool calls, keeps the last three errors oldest first with a failed tool's first output line, and the outward actions", () => {

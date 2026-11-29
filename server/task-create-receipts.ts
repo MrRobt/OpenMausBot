@@ -2,7 +2,7 @@
 // so a lost create response or a process restart cannot allocate another conversation.
 // The server's data-directory lease ensures only one server writes these synchronous receipts.
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, readdirSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { writeFileAtomic } from "./atomic.ts";
 import { DATA_DIR } from "./config.ts";
@@ -37,7 +37,56 @@ export function createReceiptActor(auth: RequestAuth): string {
 export class TaskCreateReceipts {
   private readonly dir: string;
   private readonly reservedHere = new Map<string, string>();
+  private directoryRevision: string | null = null;
   constructor(dir = join(DATA_DIR, "task-create-receipts")) { this.dir = dir; }
+
+  private readDirectoryRevision(): string | null {
+    try {
+      const st = statSync(this.dir, { bigint: true });
+      return [st.dev, st.ino, st.mtimeNs, st.ctimeNs, this.readMembership()].join(":");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+  }
+
+  private readMembership(): string {
+    return digest(readdirSync(this.dir).filter(name => /^[a-f0-9]{64}\.json$/.test(name)).sort());
+  }
+
+  private refreshDirectory(): void {
+    const revision = this.readDirectoryRevision();
+    if (revision !== this.directoryRevision) this.reservedHere.clear();
+    this.directoryRevision = revision;
+  }
+
+  private assertDirectoryCurrent(): void {
+    if (this.readDirectoryRevision() !== this.directoryRevision) {
+      this.refreshDirectory();
+      refusal("Conversation creation receipts changed during operation", 409);
+    }
+  }
+
+  // Directory metadata does not change for an in-place rewrite of a file.
+  // Recheck the exact receipt after a callback and before any further mutation.
+  private assertReceiptCurrent(file: string, expected: string): void {
+    this.assertDirectoryCurrent();
+    let actual: string;
+    try {
+      actual = readFileSync(file, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return refusal("Conversation creation receipt changed during operation", 409);
+      throw error;
+    }
+    if (actual !== expected) return refusal("Conversation creation receipt changed during operation", 409);
+    this.assertDirectoryCurrent();
+  }
+
+  private saveReceipt(file: string, receipt: Receipt): void {
+    this.assertDirectoryCurrent();
+    writeFileAtomic(file, JSON.stringify(receipt), { mode: 0o600 });
+    this.directoryRevision = this.readDirectoryRevision();
+  }
 
   private rememberReservation(threadId: string, file: string): void {
     this.reservedHere.set(threadId, file);
@@ -47,7 +96,10 @@ export class TaskCreateReceipts {
   /** Seal reservations of existing threads before deletion; a failed seal must prevent deletion. */
   sealExistingThreads(threadIds: readonly string[]): void {
     if (!threadIds.length) return;
-    const ids = new Set(threadIds);
+    this.refreshDirectory();
+    const targets = new Set(threadIds);
+    const ids = new Set(targets);
+    const pending: Array<{ file: string; receipt: Receipt; raw: string }> = [];
     // A reservation allocated by this leased process has a known receipt path.
     // Re-read it before sealing; never treat the cache as a durable receipt.
     for (const id of ids) {
@@ -60,8 +112,10 @@ export class TaskCreateReceipts {
       // so damaged receipts still fail closed with 409 and genuine IO faults are
       // still rethrown as native errors: no fail-closed / 409 invariant changes.
       let receipt: Receipt | undefined;
+      let raw = "";
       try {
-        receipt = JSON.parse(readFileSync(file, "utf8")) as Receipt;
+        raw = readFileSync(file, "utf8");
+        receipt = JSON.parse(raw) as Receipt;
       } catch {
         receipt = undefined;
       }
@@ -74,10 +128,21 @@ export class TaskCreateReceipts {
         this.reservedHere.delete(id);
         continue;
       }
-      if (!receipt.created) writeFileAtomic(file, JSON.stringify({ ...receipt, created: true }), { mode: 0o600 });
+      pending.push({ file, receipt, raw });
       ids.delete(id);
     }
-    if (!ids.size) return;
+    if (!ids.size) {
+      this.assertDirectoryCurrent();
+      for (const { file, receipt, raw } of pending) {
+        this.assertReceiptCurrent(file, raw);
+        if (!receipt.created) this.saveReceipt(file, { ...receipt, created: true });
+      }
+      return;
+    }
+    // Once a cold scan is required, its complete readback supersedes the cache
+    // for every target, including aliases of targets already found in the cache.
+    pending.length = 0;
+    this.reservedHere.clear();
     let names: string[];
     try {
       names = readdirSync(this.dir);
@@ -86,7 +151,6 @@ export class TaskCreateReceipts {
       throw error;
     }
     const candidates = new Map<string, string | null>();
-    const pending: Array<{ file: string; receipt: Receipt }> = [];
     for (const name of names) {
       if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
       const file = join(this.dir, name);
@@ -104,12 +168,14 @@ export class TaskCreateReceipts {
       const id = receipt.threadId;
       if (candidates.has(id)) candidates.set(id, null);
       else if (candidates.size < 4096) candidates.set(id, file);
-      if (ids.has(id) && !receipt.created) pending.push({ file, receipt });
+      if (targets.has(id)) pending.push({ file, receipt, raw });
     }
     // An unreadable mapping could belong to any unresolved target. Validate the
     // entire scan before sealing its reservations or publishing cached paths.
-    for (const { file, receipt } of pending) {
-      writeFileAtomic(file, JSON.stringify({ ...receipt, created: true }), { mode: 0o600 });
+    this.assertDirectoryCurrent();
+    for (const { file, receipt, raw } of pending) {
+      this.assertReceiptCurrent(file, raw);
+      if (!receipt.created) this.saveReceipt(file, { ...receipt, created: true });
     }
     for (const [id, file] of candidates) {
       if (file === null) this.reservedHere.delete(id);
@@ -124,6 +190,7 @@ export class TaskCreateReceipts {
     authorize: (id: string) => void,
   ): { task: T; replayed: boolean } {
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    this.refreshDirectory();
     const file = join(this.dir, digest([...scope, request.createId]) + ".json");
     let receipt: Receipt;
     let raw: string | undefined;
@@ -136,7 +203,8 @@ export class TaskCreateReceipts {
     }
     if (raw === undefined) {
       receipt = { threadId: randomUUID(), fingerprint: request.fingerprint, created: false };
-      writeFileAtomic(file, JSON.stringify(receipt), { mode: 0o600 });
+      this.saveReceipt(file, receipt);
+      raw = JSON.stringify(receipt);
       this.rememberReservation(receipt.threadId, file);
     } else {
       // Parsing and shape checks are also storage faults, but must surface a stable
@@ -154,17 +222,22 @@ export class TaskCreateReceipts {
       }
     }
     if (receipt.fingerprint !== request.fingerprint) return refusal("sendId already belongs to another new conversation request", 409);
+    const assertCurrent = () => this.assertReceiptCurrent(file, raw);
     const found = lookup(receipt.threadId);
+    assertCurrent();
     if (found) {
+      if (found.threadId !== receipt.threadId) return refusal("Conversation lookup returned another identity", 409);
       authorize(found.threadId);
-      if (!receipt.created) writeFileAtomic(file, JSON.stringify({ ...receipt, created: true }), { mode: 0o600 });
+      assertCurrent();
+      if (!receipt.created) this.saveReceipt(file, { ...receipt, created: true });
       return { task: found, replayed: true };
     }
     // A receipt for a deleted task is a tombstone, not permission to resurrect it.
     if (receipt.created) return refusal("The conversation for this sendId no longer exists", 409);
     const task = create(receipt.threadId);
     if (!task || task.threadId !== receipt.threadId) return refusal("Could not create the reserved conversation", 500);
-    writeFileAtomic(file, JSON.stringify({ ...receipt, created: true }), { mode: 0o600 });
+    assertCurrent();
+    this.saveReceipt(file, { ...receipt, created: true });
     return { task, replayed: false };
   }
 }

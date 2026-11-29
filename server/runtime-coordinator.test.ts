@@ -540,6 +540,21 @@ describe("RuntimeCoordinator: refusals in the legacy words", () => {
     expect(() => send(w, chief, "gen-2", undefined, tester, "Test it")).toThrow("The recipient is not an allowed peer of the sender");
   });
 
+  it("rejects conflicting completion criteria and reply semantics before returning a duplicate", () => {
+    const w = world();
+    try {
+      begun(w, chief, "gen-conflict");
+      const enqueue = (options: HandoffOptions) => w.coordinator.enqueue(chief, "gen-conflict", undefined, builder, "Verify export", options);
+      const first = enqueue({ doneWhen: "Check header", reply: "resume" });
+      expect(enqueue({ doneWhen: "Check header" })).toMatchObject({ duplicate: true, node: { id: first.node.id } });
+      expect(() => enqueue({ doneWhen: "Check rows" })).toThrow(/conflict/i);
+      expect(() => enqueue({ doneWhen: "Check header", reply: "none" })).toThrow(/conflict/i);
+      expect(() => enqueue({})).toThrow(/conflict/i);
+      expect(w.coordinator.children("gen-conflict")).toHaveLength(1);
+      expect(w.host.runs).toHaveLength(0);
+    } finally { w.coordinator.close(); }
+  });
+
   it("returns the existing request for a repeat, and runs a finished one again only with rework", async () => {
     const w = world();
     const first = send(w, chief, "gen-1", undefined, builder, "Build it");
@@ -1948,6 +1963,25 @@ describe("RuntimeCoordinator: outward restart policy, answerNode, continuation o
       await flush();
       expect(rerun.coordinator.node("gen-3")?.status).toBe("completed");
       rerun.coordinator.close();
+    } finally {
+      await removeTempDir(dir);
+    }
+  });
+
+  it("does not replay a cut root whose host reports unconfirmed outward actions", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "runtime-coordinator-unknown-"));
+    try {
+      const before = world(undefined, {}, dir);
+      beginRoot(before, "gen-unknown");
+      before.coordinator.close();
+      const recovered = world(undefined, {}, dir);
+      recovered.host.outward = () => null;
+      expect(recovered.coordinator.node("gen-unknown")).toMatchObject({ status: "failed", outcome: "interrupted", executions: 1, restarts: 0 });
+      expect(recovered.coordinator.node("gen-unknown")?.outcomeDetail).toContain("outward action status is unknown");
+      expect(recovered.coordinator.continuesAfterRestart("chief-chat")).toBe(false);
+      recovered.coordinator.tick();
+      expect(recovered.host.runs).toEqual([]);
+      recovered.coordinator.close();
     } finally {
       await removeTempDir(dir);
     }

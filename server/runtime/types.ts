@@ -159,6 +159,8 @@ export interface Assignment {
   carrying?: string[];
   /** A peer-review card allowed this before it was sent. */
   approved?: boolean;
+  /** Trusted host identity of a wake post, distinct from room batches and ordinary brief deduplication. */
+  postDelivery?: { key: string; fingerprint: string };
   /** A room brief shown once per call: every recipient of that call shares it. */
   batchKey?: string;
   /** The call that handed this out, when one call reached several teammates. */
@@ -227,6 +229,7 @@ export interface EnqueueRequest {
   /** The assignee's engine, for the level cap. */
   driverKind?: string;
   approved?: boolean;
+  postDelivery?: Assignment["postDelivery"];
   batchKey?: string;
   /** One call that hands the same work to several teammates: it counts once against the request budget. */
   fanOut?: string;
@@ -330,8 +333,8 @@ export interface TurnRunner {
   /** Display names for the envelope of a turn (ids are the fallback). */
   names(a: Assignment, parent?: Assignment): EnvelopeNames;
   /** What the cut turn of this node already did outward, as short labels. Read at open() only: a
-   * turn that acted outward is not run again. Absent or empty: the turn reruns once. */
-  outward?(a: Assignment): string[];
+   * turn that acted outward is not run again. Absent or empty: the turn reruns once. A lookup failure or malformed result blocks replay. */
+  outward?(a: Assignment): string[] | null;
   /** The assignee lives in a place that cannot be reached now (a computer that is off or asleep). Queued work for it is
    * held by no window: neither the queue bound nor the tree's stall window runs while this is true. */
   away?(a: Assignment): boolean;

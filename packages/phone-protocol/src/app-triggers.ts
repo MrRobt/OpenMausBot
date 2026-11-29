@@ -80,7 +80,16 @@ export interface AppEventAttempt {
   preview?: string;
 }
 
+export interface AppEventDeliveryIssue {
+  kind: "broker" | "local";
+  firstAt: number;
+  lastAt: number;
+  consecutiveFailures: number;
+  cursor: number;
+}
+
 export interface AppTriggerService {
+  deliveryIssue?: AppEventDeliveryIssue;
   /** "self-hosted": this server uses its own Composio key, which app events do not support. "off": OMB_COMPOSIO_BROKER=off. */
   available: boolean;
   reason?: "self-hosted" | "unavailable" | "off";

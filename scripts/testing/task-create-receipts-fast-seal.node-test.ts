@@ -39,7 +39,7 @@ test("seals a known reservation without reading unrelated historical receipts", 
       fs.readFileSync = originalRead;
       syncBuiltinESMExports();
     }
-    assert.equal(reads, 1, "a known thread should require one receipt read");
+    assert.equal(reads, 2, "a known thread should only read and revalidate its own receipt");
     assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).created, true);
     records.delete(task.threadId);
     assert.throws(() => new TaskCreateReceipts(dir).run(scope, request, lookup, create, () => {}), /no longer exists/);

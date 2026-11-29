@@ -79,6 +79,10 @@ export function eventPrompt(instructions: string, block: string): string {
 
 /** The run's prompt with one more event, or null once the run holds its share of events. */
 export function mergeEventBlock(prompt: string, block: string): string | null {
+  // Keep dry-run instructions and live business data in separate runs.
+  // Persisted legacy test prompts also remain non-mergeable.
+  const testMarker = "TEST EVENT, started from OpenMausBot:";
+  if (prompt.includes(testMarker) || block.includes(testMarker)) return null;
   const start = prompt.indexOf(BLOCK_OPEN);
   if (start === -1) return null;
   const events = prompt.split(BLOCK_OPEN).length - 1;

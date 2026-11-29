@@ -9,7 +9,7 @@ import { importLegacyDelegations, importLegacyHandoffs, type LegacyThreadResolve
 import { openRuntimeStore, type RuntimeStore } from "./runtime/store.ts";
 import { personOnly, requesterDecides, withDefault } from "./runtime/questions.ts";
 import { isStatusOnly, mayBeStatusOnly, statusReplyPrompt } from "./runtime/status-reply.ts";
-import { answersSender, childrenSince, clip, isTerminal, ownThread, path } from "./runtime/tree.ts";
+import { answersSender, childrenSince, clip, duplicateContractConflict, isTerminal, ownThread, path } from "./runtime/tree.ts";
 import type { Answerer, Assignee, Assignment, EndResult, Origin, Owner, Reply, Requester, RunInput, RunResult, StatusView, TurnRunner } from "./runtime/types.ts";
 import { sameRequest } from "./same-request.ts";
 
@@ -278,9 +278,15 @@ export class RuntimeCoordinator implements Coordinator {
     if (!answersSender(parent, mode, target) && (own ? lineage.slice(0, -1) : lineage).some(n => ancestorOf(address(n), target))) throw new Error(ANCESTOR);
     if (this.stoppedFor(root, target.botId)) throw new Error(STOPPED_AGAIN);
     const siblings = this.store.children(parent.id);
-    const existing = siblings.findLast(c => c.assignee.botId === target.botId && c.assignee.destination.groupId === target.groupId && c.brief === brief && c.mode === mode
+    const existing = options.postDelivery ? undefined : siblings.findLast(c => !c.postDelivery && c.assignee.botId === target.botId && c.assignee.destination.groupId === target.groupId && c.brief === brief && c.mode === mode
       && (!own || c.assignee.destination.threadId === target.threadId));
-    if (existing && !(rework && isTerminal(existing))) return { node: view(existing, parent), duplicate: true };
+    if (existing && !(rework && isTerminal(existing))) {
+      const wanted: Reply = mode === "notify" ? "none" : options.reply ?? "resume";
+      const reply: Reply = wanted === "none" ? "none" : root.reply === "poll" ? "poll" : wanted;
+      const conflict = duplicateContractConflict(existing, reply, options.doneWhen);
+      if (conflict) throw new Error(conflict);
+      return { node: view(existing, parent), duplicate: true };
+    }
     const limited = this.handoffLimit?.refusal(target.botId, () => this.live().filter(a => a.parentId !== undefined).length, parent.origin.kind === "person" ? "user" : "outside");
     if (limited) throw new Error(limited);
     if (mode === "work" && !rework && !own && siblings.some(c => c.mode === "work" && kindOf(c.assignee.destination.groupId, parent) === kind &&
@@ -301,6 +307,7 @@ export class RuntimeCoordinator implements Coordinator {
       assignee, mode, reply, brief: text, rework,
       ...(own ? { ownThread: true } : {}),
       ...(options.doneWhen ? { doneWhen: options.doneWhen } : {}),
+      ...(options.postDelivery ? { postDelivery: options.postDelivery } : {}),
       levels: { own: level.level, ...(level.chief !== undefined ? { chief: level.chief } : {}) },
       ...(level.driverKind !== undefined ? { driverKind: level.driverKind } : {}),
       ...(target.groupId && requestBatchKey ? { batchKey: requestBatchKey } : {}),

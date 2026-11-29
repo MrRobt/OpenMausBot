@@ -81,6 +81,7 @@ const assignmentSchema = z.object({
   guard: z.object({ stale: z.number().int().nonnegative(), errors: z.array(z.string()) }).optional(),
   carrying: z.array(z.string()).optional(),
   approved: z.boolean().optional(),
+  postDelivery: z.object({ key: z.string().regex(/^[a-f0-9]{64}$/u), fingerprint: z.string().regex(/^[a-f0-9]{64}$/u) }).optional(),
   batchKey: z.string().optional(),
   fanOut: z.string().optional(),
   version: z.literal(1),
@@ -94,7 +95,7 @@ export interface RuntimeStore {
   root(id: string): Assignment | undefined;
   /** `openSince`: only rows not finished before that time. */
   all(filter?: { rootId?: string; nonTerminal?: boolean; ownerThreadId?: string; assignee?: { botId: string; threadId: string };
-    assigneeThreadId?: string; roots?: boolean; openSince?: number }): Assignment[];
+    assigneeThreadId?: string; roots?: boolean; openSince?: number; postDeliveryKey?: string }): Assignment[];
   insert(a: Assignment, event: { kind: EventKind; detail?: string; at?: number }): void;
   update(a: Assignment, event?: { kind: EventKind; detail?: string; at?: number }): void;
   /** Nested calls join the outer transaction (a savepoint inside it). */
@@ -126,6 +127,7 @@ const SCHEMA = `
     finished_at INTEGER,
     json TEXT NOT NULL
   );
+  CREATE UNIQUE INDEX IF NOT EXISTS assignments_post_delivery ON assignments(CASE WHEN json_valid(json) THEN json_extract(json, '$.postDelivery.key') END) WHERE (CASE WHEN json_valid(json) THEN json_extract(json, '$.postDelivery.key') END) IS NOT NULL;
   CREATE INDEX IF NOT EXISTS assignments_root ON assignments(root_id);
   CREATE INDEX IF NOT EXISTS assignments_parent ON assignments(parent_id);
   CREATE INDEX IF NOT EXISTS assignments_status ON assignments(status);
@@ -314,6 +316,7 @@ export function openRuntimeStore(path: string): RuntimeStore {
     all(filter = {}) {
       const where: string[] = [];
       const params: SQLInputValue[] = [];
+      if (filter.postDeliveryKey !== undefined) { where.push("(CASE WHEN json_valid(json) THEN json_extract(json, '$.postDelivery.key') END) = ?"); params.push(filter.postDeliveryKey); }
       if (filter.rootId !== undefined) { where.push("root_id = ?"); params.push(filter.rootId); }
       if (filter.nonTerminal) where.push(LIVE);
       if (filter.ownerThreadId !== undefined) { where.push("requester_thread_id = ?"); params.push(filter.ownerThreadId); }

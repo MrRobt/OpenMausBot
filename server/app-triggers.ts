@@ -1,7 +1,7 @@
 // App-event automations: the store (DATA_DIR/app-triggers.json), their copies on the connected-apps service kept in
 // step without the person (reconciliation), and the long-poll that turns each queued event into a routine run. One
 // path on desktop, headless and Cloud: Composio posts to the service, this server collects from it.
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
@@ -11,6 +11,7 @@ import {
   GMAIL_APP,
   gmailSearchQuery,
   type AppEventAttempt,
+  type AppEventDeliveryIssue,
   type AppEventOutcome,
   type AppTrigger,
   type AppTriggerFilter,
@@ -19,7 +20,7 @@ import {
 } from "../shared/app-triggers.ts";
 import { appLabel } from "./app-event-catalog.ts";
 import { eventBlock, eventPreview, eventPrompt, matchesFilter, mergeEventBlock } from "./app-events.ts";
-import { BrokerError, type AppTriggerBroker, type BrokerEvent, type BrokerInventory, type BrokerTriggerType } from "./app-trigger-broker.ts";
+import { BrokerError, validateBrokerBatch, type AppTriggerBroker, type BrokerEvent, type BrokerInventory, type BrokerTriggerType } from "./app-trigger-broker.ts";
 import { writeFileAtomic } from "./atomic.ts";
 import { instructionsUpdateRefusal } from "./automation-instructions.ts";
 import { DATA_DIR } from "./config.ts";
@@ -31,7 +32,6 @@ const MAX_DELETED = 50;
 const RESTORE_WINDOW_MS = 7 * 24 * 60 * 60_000;
 const POLL_WAIT_S = 25;
 const IDLE_CHECK_MS = 30_000;
-const POISON_TRIES = 5;
 /** Reconciliation also reads the service's per-trigger drop counts, so it runs more often while events can arrive. */
 const RECONCILE_ACTIVE_MS = 15 * 60_000;
 const RECONCILE_IDLE_MS = 60 * 60_000;
@@ -63,7 +63,7 @@ export interface AppTriggerManagerOptions {
   accountLimit?: (botId: string, app: string) => string[] | undefined;
   runs: {
     enqueue(input: { webhookId: string; webhookName: string; prompt: string; botId: string; runOn: RoutineRunOn; deliveryId: string; receivedAt: number; eventSource: "app"; sameConversation?: boolean }): { id: string };
-    merge(triggerId: string, eventId: string, sameConversation: boolean, merge: (prompt: string) => string | null): { id: string } | null;
+    merge(triggerId: string, eventId: string, sameConversation: boolean, merge: (prompt: string, runOn: RoutineRunOn) => string | null): { id: string } | null;
     receipt(triggerId: string, eventId: string): { id: string } | null;
     pending(triggerId: string): number;
     cancelQueued(triggerId: string, message: string): void;
@@ -125,12 +125,21 @@ const attemptSchema = z.object({
   runId: z.string().optional(),
   preview: z.string().optional(),
 });
+const deliveryIssueSchema = z.object({
+  kind: z.enum(["broker", "local"]),
+  firstAt: z.number().int().nonnegative(),
+  lastAt: z.number().int().nonnegative(),
+  consecutiveFailures: z.number().int().positive(),
+  cursor: z.number().int().nonnegative(),
+});
 const fileSchema = z.object({
   version: z.literal(1),
   pollerId: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/),
   cursor: z.number().int().nonnegative(),
   triggers: z.array(storedSchema),
   attempts: z.array(attemptSchema).default([]),
+  deliveryIssue: deliveryIssueSchema.optional(),
+  releasePending: z.boolean().optional(),
   deleted: z.array(z.object({ at: z.number(), trigger: storedSchema })).default([]),
 });
 
@@ -208,10 +217,12 @@ export class AppTriggerManager {
   private deleted: Array<{ at: number; trigger: StoredTrigger }> = [];
   private pollerId = randomBytes(16).toString("base64url");
   private cursor = 0;
+  private deliveryIssue: AppEventDeliveryIssue | undefined;
   private unreadable = false;
+  private persistedHash: string | null = null;
+  private persistedDrift = false;
   private usage: { plan: "desktop" | "cloud"; eventsPerDay: number; eventsToday: number } | null = null;
   private serial: Promise<unknown> = Promise.resolve();
-  private failures = new Map<string, number>();
   private stopped = true;
   private abort = new AbortController();
   private nextReconcileAt = 0;
@@ -225,12 +236,16 @@ export class AppTriggerManager {
     this.file = options.file ?? join(DATA_DIR, "app-triggers.json");
     this.now = options.now ?? Date.now;
     try {
-      const parsed = fileSchema.safeParse(JSON.parse(readFileSync(this.file, "utf8")));
+      const raw = readFileSync(this.file);
+      const parsed = fileSchema.safeParse(JSON.parse(raw.toString("utf8")));
       if (!parsed.success) throw parsed.error;
+      this.persistedHash = createHash("sha256").update(raw).digest("hex");
       this.pollerId = parsed.data.pollerId;
       this.cursor = parsed.data.cursor;
+      this.deliveryIssue = parsed.data.deliveryIssue;
       this.triggers = parsed.data.triggers;
       this.attemptLog = parsed.data.attempts.slice(-MAX_ATTEMPTS);
+      this.releasePending = parsed.data.releasePending ?? parsed.data.deleted.length > 0;
       this.deleted = parsed.data.deleted.filter((entry) => entry.at >= this.now() - RESTORE_WINDOW_MS);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
@@ -254,9 +269,11 @@ export class AppTriggerManager {
   }
 
   service(): AppTriggerService {
+    if (this.unreadable || !this.persistedStateCurrent()) return { available: false, reason: "unavailable" };
     const service = this.options.service();
-    if (!service.available) return { available: false, reason: service.reason };
-    return { available: true, ...this.usage };
+    const issue = this.deliveryIssue ? { deliveryIssue: { ...this.deliveryIssue } } : {};
+    if (!service.available) return { available: false, reason: service.reason, ...issue };
+    return { available: true, ...this.usage, ...issue };
   }
 
   snapshot(): AppTriggersSnapshot {
@@ -336,20 +353,31 @@ export class AppTriggerManager {
     this.assertWritable();
     const trigger = this.triggers.find((candidate) => candidate.id === id);
     if (!trigger) return null;
-    const name = patch.name === undefined ? trigger.name : patch.name.trim().slice(0, NAME_MAX);
+    let name = patch.name === undefined ? trigger.name : patch.name.trim().slice(0, NAME_MAX);
     if (!name) throw new AppTriggerError("An automation needs a name.");
     if (patch.prompt !== undefined && patch.prompt.trim().length > PROMPT_MAX) throw new AppTriggerError(`Instructions can be at most ${PROMPT_MAX} characters.`);
-    const filter = patch.filter === undefined ? trigger.filter : cleanFilter(patch.filter);
+    let filter = patch.filter === undefined ? trigger.filter : cleanFilter(patch.filter);
     const reconfigure = patch.filter !== undefined || patch.config !== undefined || patch.restoreConfig !== undefined;
     let config = patch.restoreConfig ?? trigger.config;
+    let resolvedType: BrokerTriggerType | null = null;
     if (reconfigure && !patch.restoreConfig) {
       this.assertAvailable();
       const type = await this.remote(() => this.options.broker.triggerType(trigger.event));
+      resolvedType = type;
       if (!type) throw new AppTriggerError(`${trigger.eventName} can no longer be watched; delete this automation.`, 410);
-      const base = patch.config ?? (trigger.app === GMAIL_APP ? { ...trigger.config, query: undefined } : trigger.config);
-      config = triggerConfig(type, Object.fromEntries(Object.entries(base).filter(([, value]) => value !== undefined)), filter);
+
+
     }
     await this.exclusive(async () => {
+      this.assertWritable();
+      if (!this.triggers.includes(trigger)) throw new AppTriggerError("The automation changed or was deleted while the update was pending.", 409);
+      if (patch.name === undefined) name = trigger.name;
+      if (patch.filter === undefined) filter = trigger.filter;
+      config = patch.restoreConfig ?? trigger.config;
+      if (resolvedType) {
+        const latestBase = patch.config ?? (trigger.app === GMAIL_APP ? { ...trigger.config, query: undefined } : trigger.config);
+        config = triggerConfig(resolvedType, Object.fromEntries(Object.entries(latestBase).filter(([, value]) => value !== undefined)), filter);
+      }
       if (options.protectInstructions) {
         const refusal = instructionsUpdateRefusal(trigger.prompt, patch.prompt);
         if (refusal) throw new AppTriggerError(refusal, 409);
@@ -390,12 +418,23 @@ export class AppTriggerManager {
     this.assertWritable();
     const trigger = this.triggers.find((candidate) => candidate.id === id);
     if (!trigger) return false;
-    await this.exclusive(async () => {
+    const removed = await this.exclusive(async () => {
+      this.assertWritable();
+      if (!this.triggers.includes(trigger)) return false;
+      // Persist queued cancellations before forgetting the automation.
+      this.options.runs.cancelQueued(id, "The automation was deleted before this event's run started");
+      const previousTriggers = this.triggers, previousDeleted = this.deleted, previousReleasePending = this.releasePending;
+      this.releasePending = true;
       this.triggers = this.triggers.filter((candidate) => candidate !== trigger);
       this.deleted = [...this.deleted.filter((entry) => entry.at >= this.now() - RESTORE_WINDOW_MS && entry.trigger.id !== id),
         { at: this.now(), trigger: structuredClone(trigger) }].slice(-MAX_DELETED);
-      this.options.runs.cancelQueued(id, "The automation was deleted before this event's run started");
-      this.save();
+      try { this.save(); }
+      catch (error) {
+        this.triggers = previousTriggers;
+        this.deleted = previousDeleted;
+        this.releasePending = previousReleasePending;
+        throw error;
+      }
       try {
         await this.release(trigger.remote.triggerId);
       } catch (error) {
@@ -403,9 +442,10 @@ export class AppTriggerManager {
         this.releasePending = true;
         this.nextReconcileAt = this.now();
       }
+      return true;
     });
-    this.options.emit?.({ kind: "app-trigger.deleted", triggerId: id });
-    return true;
+    if (removed) this.options.emit?.({ kind: "app-trigger.deleted", triggerId: id });
+    return removed;
   }
 
   /** Brings back one deleted in the last week, with its settings; the service copy is made again. */
@@ -416,12 +456,26 @@ export class AppTriggerManager {
       if (!entry || this.triggers.some((trigger) => trigger.id === id)) return null;
       if (this.options.botState(entry.trigger.botId) === "missing") throw new AppTriggerError("The assigned bot no longer exists.", 410);
       if (!this.botMayUse(entry.trigger.botId, entry.trigger.app, entry.trigger.accountId)) throw new AppTriggerError(ACCOUNT_NOT_ALLOWED, 403);
-      const trigger: StoredTrigger = { ...structuredClone(entry.trigger), remote: { state: "pending" }, updatedAt: this.now() };
+      const pending: StoredTrigger = { ...structuredClone(entry.trigger), remote: { state: "pending" }, updatedAt: this.now() };
+      const previousTriggers = this.triggers, previousDeleted = this.deleted;
+      this.deleted = this.deleted.filter((candidate) => candidate !== entry);
+      this.triggers = [pending, ...previousTriggers];
+      try { this.save(); }
+      catch (error) {
+        this.triggers = previousTriggers;
+        this.deleted = previousDeleted;
+        throw error;
+      }
+      const trigger = structuredClone(pending);
       try { await this.bind(trigger); await this.applyEnabled(trigger.remote.triggerId, trigger.enabled); }
       catch (error) { this.markRemoteFailure(trigger, error); }
-      this.deleted = this.deleted.filter((candidate) => candidate !== entry);
-      this.triggers.unshift(trigger);
-      this.save();
+      this.triggers = this.triggers.map((candidate) => candidate === pending ? trigger : candidate);
+      try { this.save(); }
+      catch (error) {
+        this.triggers = this.triggers.map((candidate) => candidate === trigger ? pending : candidate);
+        this.wake();
+        throw error;
+      }
       this.emitTrigger(trigger);
       this.wake();
       return publicTrigger(trigger);
@@ -430,12 +484,14 @@ export class AppTriggerManager {
 
   /** Why a queued run of this automation may not start now, checked as it starts: its bot lost the account since the event came in. */
   runRefusal(id: string): string | null {
+    if (this.unreadable || !this.persistedStateCurrent()) return "Saved app automations cannot be trusted. Repair the saved file and restart before running this automation.";
     const trigger = this.triggers.find((candidate) => candidate.id === id);
     return trigger && !this.botMayUse(trigger.botId, trigger.app, trigger.accountId) ? QUEUED_RUN_REFUSED : null;
   }
 
   /** A test event marked as one, sent through the service's real queue when the automation has its copy there. */
   async runNow(id: string): Promise<{ via: "service" | "here"; runId?: string } | null> {
+    this.assertWritable();
     const trigger = this.triggers.find((candidate) => candidate.id === id);
     if (!trigger) return null;
     if (!this.botMayUse(trigger.botId, trigger.app, trigger.accountId)) throw new AppTriggerError(ACCOUNT_NOT_ALLOWED, 403);
@@ -447,8 +503,12 @@ export class AppTriggerManager {
         return { via: "service" };
       } catch (error) {
         if (!(error instanceof BrokerError) || !error.transient) throw new AppTriggerError(error instanceof Error ? error.message : String(error), 502);
+        // The service may have accepted the event before the response was lost.
+        this.wake();
+        throw new AppTriggerError("The test event may have been accepted; its delivery is unconfirmed. Check the event history before trying again.", 502);
       }
     }
+    this.assertWritable();
     const eventId = `test_${randomUUID()}`;
     const run = this.options.runs.enqueue({
       webhookId: trigger.id, webhookName: trigger.name, botId: trigger.botId, runOn: trigger.runOn, deliveryId: eventId, receivedAt: this.now(),
@@ -490,20 +550,12 @@ export class AppTriggerManager {
   /** Handles one batch in order. The cursor (the service's ack) moves only after the runs and this file are saved:
    *  a crash before that brings the same events back, and each event's run receipt stops a second run. */
   receive(events: BrokerEvent[], cursor: number): void {
+    this.assertWritable();
+    validateBrokerBatch(this.cursor, events, cursor);
     let next = this.cursor;
     try {
       for (const event of events) {
-        try {
-          this.handle(event);
-        } catch (error) {
-          const tries = (this.failures.get(event.id) ?? 0) + 1;
-          this.failures.set(event.id, tries);
-          if (tries < POISON_TRIES) throw error;
-          this.failures.delete(event.id);
-          for (const trigger of this.bound(event.triggerId)) {
-            this.record(trigger, event, "rejected", { reason: `Could not be handled: ${error instanceof Error ? error.message : String(error)}`.slice(0, 300) });
-          }
-        }
+        this.handle(event);
         next = event.seq;
       }
       next = Math.max(next, cursor);
@@ -521,6 +573,15 @@ export class AppTriggerManager {
     }
     if (event.kind === "trigger_disabled") {
       for (const trigger of this.bound(event.triggerId)) this.setProblem(trigger, { kind: "reconnect", at: this.now() });
+      return;
+    }
+    // A recognized event with a non-representable timestamp is permanently
+    // invalid, unlike a transient storage failure. Persist a rejection without
+    // its payload, so it cannot indefinitely block later valid deliveries.
+    if (!Number.isFinite(new Date(event.receivedAt).getTime())) {
+      for (const trigger of this.bound(event.triggerId)) {
+        this.record(trigger, { ...event, receivedAt: this.now(), event: {} }, "rejected", { reason: "Invalid event timestamp" });
+      }
       return;
     }
     const data = event.event.data ?? {};
@@ -548,7 +609,7 @@ export class AppTriggerManager {
         continue;
       }
       const block = eventBlock(trigger, { id: event.id, receivedAt: event.receivedAt, test: event.kind === "test", data });
-      const joined = this.options.runs.merge(trigger.id, event.id, trigger.sameConversation === true, (prompt) => mergeEventBlock(prompt, block));
+      const joined = this.options.runs.merge(trigger.id, event.id, trigger.sameConversation === true, (prompt, runOn) => runOn === trigger.runOn && prompt.startsWith(eventPrompt(trigger.prompt, "")) ? mergeEventBlock(prompt, block) : null);
       let runId = joined?.id;
       if (!runId) {
         if (this.options.runs.pending(trigger.id) >= DEFAULT_MAX_PENDING_RUNS) {
@@ -588,23 +649,43 @@ export class AppTriggerManager {
           continue;
         }
         await this.pollOnce(signal);
+        if (signal.aborted) continue;
+        if (this.deliveryIssue) this.updateDeliveryIssue(undefined);
+        if (failures > 0) this.log(`event delivery recovered after ${failures} consecutive failures`);
         failures = 0;
       } catch (error) {
         if (this.stopped || version !== this.runVersion) break;
         if (signal.aborted) continue;
         failures += 1;
+        const now = this.now();
+        this.updateDeliveryIssue({
+          kind: error instanceof BrokerError ? "broker" : "local",
+          firstAt: this.deliveryIssue?.firstAt ?? now,
+          lastAt: now,
+          consecutiveFailures: Math.min(Number.MAX_SAFE_INTEGER, (this.deliveryIssue?.consecutiveFailures ?? 0) + 1),
+          cursor: this.cursor,
+        });
         const retry = error instanceof BrokerError && (error.status === 409 || error.transient) && error.retryAfterS ? error.retryAfterS * 1000 : 0;
-        await this.sleep(retry || Math.min(60_000, 1_000 * 2 ** Math.min(failures, 6)), this.abort.signal);
+        const delay = retry || Math.min(60_000, 1_000 * 2 ** Math.min(failures, 6));
+        if (Number.isInteger(Math.log2(failures))) this.log(`event delivery failed (attempt ${failures}, retry in ${delay}ms, cursor ${this.cursor})`);
+        await this.sleep(delay, this.abort.signal);
       }
     }
   }
 
   /** One long-poll: acks everything handled so far (the cursor) and handles what comes back. */
   async pollOnce(signal?: AbortSignal, waitS = POLL_WAIT_S): Promise<number> {
-    const { events, cursor } = await this.options.broker.poll({ after: this.cursor, waitS, poller: this.pollerId, signal });
+    this.assertWritable();
+    const after = this.cursor;
+    const { events, cursor } = await this.options.broker.poll({ after, waitS, poller: this.pollerId, signal });
     if (signal?.aborted) return 0;
-    if (events.length || cursor > this.cursor) this.receive(events, cursor);
-    return events.length;
+    return this.exclusive(async () => {
+      if (signal?.aborted) return 0;
+      if (this.cursor !== after) throw new BrokerError("Stale event batch cursor", 409);
+      validateBrokerBatch(after, events, cursor);
+      if (events.length) this.receive(events, cursor);
+      return events.length;
+    });
   }
 
   private pollable(): boolean {
@@ -612,10 +693,12 @@ export class AppTriggerManager {
   }
 
   private async reconcileNow(): Promise<void> {
+    this.assertWritable();
     if (!this.options.service().available) return;
     const inventory = await this.options.broker.inventory();
     this.usage = { plan: inventory.limits.plan, eventsPerDay: inventory.limits.eventsPerDay, eventsToday: inventory.usage.eventsToday };
     const accounts = await this.options.connectedApps().catch(() => null);
+    this.assertWritable();
     const bindings = new Map(inventory.triggers.map((binding) => [binding.triggerId, binding]));
     const changed = new Set<StoredTrigger>();
     for (const trigger of this.triggers) {
@@ -630,6 +713,7 @@ export class AppTriggerManager {
     }
     const wanted = new Set(this.triggers.map((trigger) => trigger.remote.triggerId).filter((id): id is string => Boolean(id)));
     for (const triggerId of wanted) {
+      this.assertWritable();
       const binding = bindings.get(triggerId);
       const desired = this.wantsEnabled(triggerId);
       if (binding && (binding.enabled !== desired || (desired && binding.remote?.state === "disabled"))) {
@@ -640,12 +724,14 @@ export class AppTriggerManager {
       .filter((triggerId) => !wanted.has(triggerId));
     let removed = true;
     for (const triggerId of new Set(orphans)) {
+      this.assertWritable();
       await this.options.broker.remove(triggerId).catch((error) => {
         removed = false;
         this.log(`could not remove ${triggerId}: ${String(error)}`);
       });
     }
-    if (removed && inventory.unbound !== null) this.releasePending = false;
+    if (!removed) this.releasePending = true;
+    else if (inventory.unbound !== null) this.releasePending = false;
     this.save();
     for (const trigger of changed) this.emitTrigger(trigger);
     this.options.emit?.({ kind: "app-trigger.service", service: this.service() });
@@ -729,6 +815,7 @@ export class AppTriggerManager {
   }
 
   private async bind(trigger: StoredTrigger): Promise<void> {
+    this.assertWritable();
     if (this.serviceOutOfReach()) return;
     const { triggerId } = await this.options.broker.create({ slug: trigger.event, connectedAccountId: trigger.accountId, config: trigger.config });
     trigger.remote = { triggerId, state: "active", syncedAt: this.now() };
@@ -737,6 +824,7 @@ export class AppTriggerManager {
 
   /** Several automations with the same settings share one service copy; it goes only when the last one does. */
   private async release(triggerId: string | undefined): Promise<void> {
+    this.assertWritable();
     if (!triggerId) return;
     if (this.triggers.some((trigger) => trigger.remote.triggerId === triggerId)) {
       await this.applyEnabled(triggerId);
@@ -751,6 +839,7 @@ export class AppTriggerManager {
 
   /** A new or restored automation is not in this.triggers yet when its binding is configured. */
   private async applyEnabled(triggerId: string | undefined, alsoEnabled = false): Promise<void> {
+    this.assertWritable();
     if (triggerId && !this.serviceOutOfReach()) await this.options.broker.setEnabled(triggerId, alsoEnabled || this.wantsEnabled(triggerId));
   }
 
@@ -824,6 +913,19 @@ export class AppTriggerManager {
 
   private assertWritable(): void {
     if (this.unreadable) throw new AppTriggerError("Saved app automations could not be read. Repair app-triggers.json before changing them.", 503);
+    if (!this.persistedStateCurrent()) throw new AppTriggerError("Saved app automations changed on disk or could not be read. Repair the saved file and restart before changing automations.", 503);
+  }
+
+  private persistedStateCurrent(): boolean {
+    if (this.persistedDrift) return false;
+    try {
+      if (createHash("sha256").update(readFileSync(this.file)).digest("hex") === this.persistedHash) return true;
+    } catch (error) {
+      if (this.persistedHash === null && (error as NodeJS.ErrnoException).code === "ENOENT") return true;
+    }
+    this.persistedDrift = true;
+    this.log("saved app automations changed on disk or became unreadable; repair and restart required");
+    return false;
   }
 
   private emitTrigger(trigger: StoredTrigger): void {
@@ -844,12 +946,27 @@ export class AppTriggerManager {
     (this.options.log ?? ((text) => console.warn(`app events: ${text}`)))(line);
   }
 
-  private save(overrides: { cursor?: number } = {}): void {
-    if (this.unreadable) return;
+  private updateDeliveryIssue(issue: AppEventDeliveryIssue | undefined): void {
+    try {
+      this.save({ deliveryIssue: issue ?? null });
+    } catch {
+      this.log("could not persist event delivery status");
+      return;
+    }
+    this.deliveryIssue = issue;
+    this.options.emit?.({ kind: "app-trigger.service", service: this.service() });
+  }
+
+  private save(overrides: { cursor?: number; deliveryIssue?: AppEventDeliveryIssue | null } = {}): void {
+    this.assertWritable();
     mkdirSync(dirname(this.file), { recursive: true });
-    writeFileAtomic(this.file, JSON.stringify({
+    const contents = JSON.stringify({
       version: 1, pollerId: this.pollerId, cursor: overrides.cursor ?? this.cursor, triggers: this.triggers, attempts: this.attemptLog, deleted: this.deleted,
-    } satisfies z.input<typeof fileSchema>, null, 2), { mode: 0o600 });
+      deliveryIssue: overrides.deliveryIssue === null ? undefined : overrides.deliveryIssue ?? this.deliveryIssue,
+      releasePending: this.releasePending,
+    } satisfies z.input<typeof fileSchema>, null, 2);
+    writeFileAtomic(this.file, contents, { mode: 0o600 });
+    this.persistedHash = createHash("sha256").update(contents).digest("hex");
   }
 }
 

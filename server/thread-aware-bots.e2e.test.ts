@@ -784,6 +784,12 @@ describe("post_to_thread", () => {
       expect(quiet.status, JSON.stringify(quiet.body)).toBe(200);
       expect(quiet.body).toMatchObject({ deliveryId: "build-1", threadId: notes, botName: "Pam", woke: false });
       expect((await post({ toThreadId: notes, message: "The build is green.", deliveryId: "build-1" })).body).toMatchObject({ duplicate: true });
+      for (const changed of [{ message: "The build is red." }, { message: "The build is green.", wake: true }]) {
+        const conflict = await post({ toThreadId: notes, deliveryId: "build-1", ...changed });
+        expect(conflict.status).toBe(409);
+        expect(conflict.body.error).toMatch(/conflict/i);
+        expect(conflict.body.duplicate).toBeUndefined();
+      }
       const rows = (await messages(notes)).filter((message) => message.threadPost);
       expect(rows).toHaveLength(1);
       expect(rows[0]).toMatchObject({ role: "bot", kind: "activity", from: { botId: pm.id, name: "Pam" }, tool: { output: "The build is green." },

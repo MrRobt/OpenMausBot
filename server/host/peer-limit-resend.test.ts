@@ -129,6 +129,18 @@ describe("peer limit resend", () => {
     }
   });
 
+  it("does not resend after an unconfirmed outward invocation missing its item identity", async () => {
+    const pending = { ...toolCall, tool: { name: "GMAIL_SEND_EMAIL" } } as Message;
+    expect(nothingRan([pending, failure], 100, "turn-1")).toBe(false);
+    const { resend, startTurn, failed } = fixture([ask, pending, failure]);
+    resend.track({ generation: "gen-1", botId: "helper", threadId: "t1", text: "x", opts: peerOpts, userMessage: ask });
+    resend.ended(failed, "gen-1", false);
+    expect(resend.hold("gen-1", { ok: false, text: "limit" })).toBe(false);
+    expect(resend.resend("t1")).toBe(false);
+    await flush();
+    expect(startTurn).not.toHaveBeenCalled();
+  });
+
   it("reports the held failure as before when no backup can take it or a newer turn took the thread", async () => {
     const none = fixture([ask, failure], { takeover: () => ({ weighBackups: () => ({ backups: [], skipped: [] }), passedOver: () => {}, carriedOn: () => [] }) } as never);
     none.resend.track({ generation: "gen-1", botId: "helper", threadId: "t1", text: "x", opts: peerOpts, userMessage: ask });

@@ -20,7 +20,7 @@ export function loadEventReceipts(
 ): EventRunReceipt[] {
   const receipts = Array.isArray(saved) ? saved.flatMap((receipt) => {
     const parsed = receiptSchema.safeParse(receipt);
-    return parsed.success ? [parsed.data] : [];
+    return parsed.success && parsed.data.acceptedAt >= now - EVENT_RETRY_WINDOW_MS ? [parsed.data] : [];
   }) : [];
   const known = new Set(receipts.map((receipt) => JSON.stringify([receipt.webhookId, receipt.deliveryId])));
   for (const run of runs) {

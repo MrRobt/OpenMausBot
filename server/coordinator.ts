@@ -118,6 +118,8 @@ export interface HandoffOptions {
   reply?: Reply;
   thread?: "standing" | "new";
   rework?: boolean;
+  /** Trusted host-provided wake post identity. */
+  postDelivery?: Assignment["postDelivery"];
   requestBatchKey?: string;
   /** One call handing the same work to several teammates: it counts once against the request budget. */
   fanOut?: string;
@@ -166,7 +168,7 @@ export interface CoordinatorHost {
   levelOf(target: RoomAddress, source?: HandoffView): { level: Level; chief?: Level; driverKind?: string };
   chiefOf(address: RoomAddress): boolean;
   /** What the cut turn already did outward (sent, posted, paid): a turn that acted outward is not run again. */
-  outward?(node: HandoffView): string[];
+  outward?(node: HandoffView): string[] | null;
   /** The node's bot lives in a place that cannot be reached now: its queued work waits without a clock (runtime `away`). */
   away?(node: HandoffView): boolean;
   /** Whether `joiner`'s requester may read the answer `first` gives its own (the same people see both conversations),

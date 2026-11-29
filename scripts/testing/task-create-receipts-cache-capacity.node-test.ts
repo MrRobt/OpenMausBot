@@ -204,9 +204,9 @@ console.log("RESULT:" + JSON.stringify({ firstReads, secondReads, createdA, crea
     const result = JSON.parse(line.slice("RESULT:".length)) as { firstReads: number; secondReads: number; createdA: boolean; createdB: boolean };
 
     // The first seal rebuilt the cache by reading the whole directory; the
-    // second seal hit that freshly rebuilt cache in a single read.
+    // second seal reads the cached target and revalidates its contents.
     assert.ok(result.firstReads >= 3, "the cold start scanned every on-disk receipt");
-    assert.equal(result.secondReads, 1, "the rebuilt cache serves the next seal with one read");
+    assert.equal(result.secondReads, 2, "the rebuilt cache reads and revalidates only the target");
     assert.equal(result.createdA, true);
     assert.equal(result.createdB, true);
     assert.equal(parse(join(dir, nameA)).created, true);

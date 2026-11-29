@@ -68,6 +68,12 @@ export const clip = (text: string, max: number): string => text.length > max ? t
 
 export const isTerminal = (a: Assignment): boolean => terminal(a.status);
 
+export function duplicateContractConflict(existing: Assignment, reply: Assignment["reply"], doneWhen?: string): string | undefined {
+  if (existing.reply !== reply || (existing.doneWhen || "") !== (doneWhen || "")) {
+    return "Conflicting duplicate request: completion criteria or reply mode differ; the original assignment is unchanged. Use explicit rework after it settles.";
+  }
+}
+
 export const awaited = (children: readonly Assignment[]): Assignment[] => children.filter(c => c.reply !== "none");
 
 /** Parked on something its requester hears of at once: a question answered in words, or, at Full access, a card too, so

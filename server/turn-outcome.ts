@@ -97,13 +97,13 @@ const ERRORS_KEPT = 3;
 const toolRows = (rows: readonly Message[]) =>
   rows.filter((row) => row.role === "bot" && row.kind === "activity" && row.tool !== undefined);
 
-/** The one outward-action classifier: the restart policy uses it so a cut turn that already acted never reruns. */
-export function outwardActions(rows: readonly Message[]): string[] {
+
+function outwardLabels(rows: readonly Message[]): string[] {
   const labels: string[] = [];
   const add = (label: string) => { if (!labels.includes(label)) labels.push(label); };
   for (const row of toolRows(rows)) {
     const tool = row.tool!;
-    if (tool.ok === false) continue;
+    // A failed acknowledgement can follow a real outward write.
     if (isOutboundTool(tool.name)) { add(tool.name); continue; }
     if (!SHELL_TOOL.test(tool.name)) continue;
     const command = [tool.input, tool.summary].filter((text): text is string => typeof text === "string").join("\n");
@@ -113,6 +113,14 @@ export function outwardActions(rows: readonly Message[]): string[] {
   return labels;
 }
 
+/** Null means an outward action was observed but its result is not known; recovery must not replay it. */
+export function outwardActions(rows: readonly Message[]): string[] | null {
+  const tools = toolRows(rows);
+  const unconfirmed = tools.filter(({ tool }) => tool!.ok !== true || !tool!.itemId);
+  if (outwardLabels(unconfirmed).length) return null;
+  return outwardLabels(tools);
+}
+
 export function turnEvidence(rows: readonly Message[]): TurnEvidence {
   const tools = toolRows(rows);
   const errors = tools.filter((row) => row.tool!.ok === false).map((row) => {
@@ -120,9 +128,9 @@ export function turnEvidence(rows: readonly Message[]): TurnEvidence {
     const output = tool.itemId && typeof tool.output === "string" ? tool.output.split("\n").find((line) => line.trim()) : undefined;
     return clip(output ? `${tool.name}: ${output}` : tool.name, ERROR_CHARS);
   }).slice(-ERRORS_KEPT);
-  const okToolCalls = tools.filter((row) => row.tool!.ok === true && row.tool!.itemId !== undefined).length;
+  const okToolCalls = tools.filter((row) => row.tool!.ok === true && Boolean(row.tool!.itemId)).length;
   // Reports require acknowledgement; restart protection remains conservative.
-  const outward = outwardActions(tools.filter((row) => row.tool!.ok === true));
+  const outward = outwardLabels(tools.filter((row) => row.tool!.ok === true && Boolean(row.tool!.itemId)));
   return { toolCalls: tools.filter((row) => row.tool!.itemId !== undefined).length, okToolCalls, errors, ...(outward.length ? { outward } : {}) };
 }
 
@@ -146,7 +154,7 @@ export function nothingRan(rows: readonly Message[], since: number, turnId: stri
   const said = stopError?.trim();
   // The turn's digest is written after it ends and only sums it up.
   return !rows.some((row) => row.at >= since && row.role === "bot" && row.kind !== "digest" && row.kind !== "compaction" && row.kind !== "screen" && row.roomRequest?.phase !== "request" && (!turnId || !row.turnId || row.turnId === turnId) && (
-    row.kind === "activity" ? Boolean(row.tool?.itemId)
+    row.kind === "activity" ? Boolean(row.tool?.itemId) || outwardLabels([row]).length > 0
       : row.kind === "text" ? Boolean(row.text?.trim()) && row.text!.trim() !== said
         : true));
 }

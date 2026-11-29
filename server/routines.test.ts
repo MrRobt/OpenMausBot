@@ -3561,6 +3561,37 @@ describe("RoutineManager", () => {
       expect(reloaded.filter((run) => isRoutineProblemRun(run) && !run.seenAt)).toEqual([]);
     });
 
+    it("cancels an in-flight bot run and its turn when the routine is deleted", async () => {
+      const start = Date.parse("2026-09-13T08:00:00Z");
+      const h = harness(start);
+      const routine = h.manager.create({ name: "Running job", prompt: "Check the fixture", botId: "maus-1",
+        schedule: { type: "interval", everyMinutes: 5, anchorAt: start } });
+      h.setNow(routine.nextRunAt!);
+      await h.manager.tick();
+      const running = h.manager.listRuns()[0]!;
+      expect(running.status).toBe("running");
+      h.interruptedTurns.length = 0;
+      expect(h.manager.remove(routine.id)).toBe(true);
+      expect(h.manager.listRuns()[0]).toMatchObject({ status: "cancelled", error: "The routine was deleted", finishedAt: routine.nextRunAt! });
+      expect(h.interruptedTurns).toEqual([{ botId: running.botId, threadId: running.threadId }]);
+      expect(h.emitted.some(frame => frame.kind === "routine.deleted" && frame.routineId === routine.id)).toBe(true);
+    });
+
+    it("stops a running room-goal run when its routine is deleted", async () => {
+      const start = Date.parse("2026-09-13T08:00:00Z");
+      const h = harness(start);
+      const routine = h.manager.create({ name: "Running goal", prompt: "Check the fixture", target: "room-goal", botId: "chief-1", groupId: "room-1",
+        schedule: { type: "interval", everyMinutes: 5, anchorAt: start } });
+      h.setNow(routine.nextRunAt!);
+      await h.manager.tick();
+      const running = h.manager.listRuns()[0]!;
+      expect(running.status).toBe("running");
+      h.interruptedGoals.length = 0;
+      expect(h.manager.remove(routine.id)).toBe(true);
+      expect(h.manager.listRuns()[0]).toMatchObject({ status: "cancelled", goalStatus: "stopped", error: "The routine was deleted" });
+      expect(h.interruptedGoals).toEqual([{ groupId: running.groupId, threadId: running.threadId }]);
+    });
+
     it("turns the Routines indicator off when the deleted routine held the only unseen problems", async () => {
       const { h, doomed, kept } = await history();
       h.manager.markSeen(h.manager.listRuns().find((run) => run.routineName === "Kept report")!.id);

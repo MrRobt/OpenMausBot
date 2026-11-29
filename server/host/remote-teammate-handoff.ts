@@ -258,7 +258,7 @@ export function createRemoteHandoff(deps: RemoteHandoffDeps) {
       remind: (node, closesAt) => { if (!remote(node)) inner.remind?.(node, closesAt); },
       levelOf: (target, source) => (isRemoteBotId(target.botId) ? { level: "full" } : inner.levelOf(target, source)),
       chiefOf: (address) => (isRemoteBotId(address.botId) ? false : inner.chiefOf(address)),
-      outward: (node) => (remote(node) ? [] : inner.outward?.(node) ?? []),
+      outward: (node) => (remote(node) ? [] : inner.outward ? inner.outward(node) : []),
       shareAnswer: (first, joiner) => (remote(first) || remote(joiner) ? false : inner.shareAnswer?.(first, joiner) ?? false),
     };
   }

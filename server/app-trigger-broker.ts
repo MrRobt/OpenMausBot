@@ -58,8 +58,8 @@ const inventorySchema = z.object({
 export type BrokerInventory = z.infer<typeof inventorySchema>;
 
 const brokerEventSchema = z.object({
-  seq: z.number(),
-  id: z.string(),
+  seq: z.number().int().positive(),
+  id: z.string().min(1),
   kind: z.enum(["message", "test", "trigger_disabled", "account_expired"]),
   triggerId: z.string().nullable(),
   receivedAt: z.number(),
@@ -71,7 +71,16 @@ const brokerEventSchema = z.object({
   }).passthrough(),
 });
 export type BrokerEvent = z.infer<typeof brokerEventSchema>;
-const pollSchema = z.object({ events: z.array(z.unknown()), cursor: z.number() });
+const pollSchema = z.object({ events: z.array(brokerEventSchema), cursor: z.number().int().nonnegative() });
+
+export function validateBrokerBatch(after: number, events: BrokerEvent[], cursor: number): void {
+  let previous = after;
+  for (const event of events) {
+    if (!Number.isSafeInteger(event.seq) || event.seq <= previous) throw new BrokerError("Invalid event batch sequence order", 502);
+    previous = event.seq;
+  }
+  if (cursor !== previous) throw new BrokerError("Invalid event batch cursor", 502);
+}
 
 export interface AppTriggerBroker {
   triggerTypes(apps: string[]): Promise<Record<string, { types?: BrokerTriggerType[]; error?: string }>>;
@@ -151,13 +160,10 @@ export function brokerClient(access: () => BrokerAccess | null, fetchImpl: typeo
     async poll({ after, waitS, poller, signal }) {
       const query = new URLSearchParams({ after: String(after), wait: String(waitS), limit: "50" });
       const response = await call(`/v1/events?${query}`, { headers: { "x-omb-poller": poller }, signal, timeoutMs: (waitS + 15) * 1000 });
-      const body = pollSchema.parse(await json(response));
-      // One malformed row must not stall the queue: it is skipped, and the cursor still moves past it.
-      const events = body.events.flatMap((event) => {
-        const parsed = brokerEventSchema.safeParse(event);
-        return parsed.success ? [parsed.data] : [];
-      });
-      return { events, cursor: body.cursor };
+      const body = pollSchema.safeParse(await json(response).catch(() => null));
+      if (!body.success) throw new BrokerError("Invalid event batch returned by the connected-apps service", 502);
+      validateBrokerBatch(after, body.data.events, body.data.cursor);
+      return body.data;
     },
     async testEvent(triggerId, data) {
       await (await call("/v1/events/test", { method: "POST", body: JSON.stringify({ triggerId, data }) })).body?.cancel();

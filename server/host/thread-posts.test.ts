@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { closeMessageDb, insertMessage, withCommandReceipt } from "../message-db.ts";
+import { threadPostKey, threadPostReceipt } from "./thread-post-receipts.ts";
 
 import type { WireMessage as Message } from "../../shared/wire.ts";
 import { deliveryIdProblem, findThreadPost, postToThread, threadPostRow, unreadThreadPosts } from "./thread-posts.ts";
@@ -56,7 +58,7 @@ describe("thread posts", () => {
         senderId: sender, fromThreadId: "from-run", waitsOn: () => false,
         store: { botByThread: (id: string) => (id.startsWith("t-") ? { id: "bot-b", name: "Writer" } : undefined),
           groupByThread: (id: string) => (rooms.includes(id) ? { id: "room" } : undefined), messagesFor: () => [] },
-        coordinateBots: async (call: unknown) => { calls.push(call); return { status: 200, body: { receipts: [{ outcome: "delivered", requestId: "r1" }] } }; },
+        coordinateBots: async (call: unknown) => { calls.push(call); return { status: 200, body: { receipts: [{ outcome: "queued", requestId: "r1", botId: "bot-b", threadId: "t-1" }] } }; },
       } as unknown as Parameters<typeof postToThread>[1] };
     };
 
@@ -68,23 +70,77 @@ describe("thread posts", () => {
       expect(calls).toHaveLength(1);
     });
 
+    it("refuses a delivery id reused for different content or wake mode", async () => {
+      const { calls, deps: d } = deps("sender-content-conflict");
+      const body = { toThreadId: "t-1", message: "original", wake: false, deliveryId: "stable-content" };
+      expect((await postToThread(body, d)).status).toBe(200);
+      for (const changed of [{ ...body, message: "different" }, { ...body, wake: true }]) {
+        const result = await postToThread(changed, d);
+        expect(result.status).toBe(409);
+        expect(result.body.error).toMatch(/conflict/i);
+        expect(result.body.duplicate).toBeUndefined();
+      }
+      expect((await postToThread(body, d)).body.duplicate).toBe(true);
+      expect(calls).toHaveLength(1);
+    });
+
+    it("checks content and wake mode against a persisted no-wake row when the cache is cold", async () => {
+      const { calls, deps: d } = deps(from.id);
+      insertMessage("t-1", row("persisted-row", "original", "cold-contract"));
+      closeMessageDb();
+      const body = { toThreadId: "t-1", message: "original", deliveryId: "cold-contract" };
+      expect((await postToThread(body, d)).body.duplicate).toBe(true);
+      for (const changed of [{ ...body, message: "different" }, { ...body, wake: true }]) {
+        const result = await postToThread(changed, d);
+        expect(result.status).toBe(409);
+        expect(result.body.error).toMatch(/conflict/i);
+        expect(result.body.duplicate).toBeUndefined();
+      }
+      expect(calls).toHaveLength(0);
+    });
+
+    it("does not acknowledge or send an ambiguous or cache-only historical delivery", async () => {
+      for (const kind of ["cache-only", "duplicate", "wrong-author"]) {
+        const { calls, deps: d } = deps(from.id);
+        const body = { toThreadId: "t-1", message: "historical note", deliveryId: "legacy-" + kind };
+        const original = row("legacy-row-" + kind, body.message, body.deliveryId);
+        d.store.messagesFor = () => [original];
+        if (kind === "duplicate") {
+          insertMessage(body.toThreadId, original);
+          insertMessage(body.toThreadId, { ...original, id: original.id + "-2" });
+        } else if (kind === "wrong-author") {
+          insertMessage(body.toThreadId, { ...original, from: { botId: "other", name: "Other", color: "#123" } });
+        }
+        closeMessageDb();
+        const response = await postToThread(body, d);
+        expect(response.status, kind).toBe(409);
+        expect(response.body.duplicate, kind).toBeUndefined();
+        expect(calls, kind).toHaveLength(0);
+        expect(threadPostReceipt(threadPostKey(d.senderId, body.deliveryId))?.acknowledged, kind).not.toBe(true);
+      }
+    });
+
     it("refuses a delivery id reused for another thread instead of calling it a duplicate", async () => {
       const { calls, deps: d } = deps("sender-reuse");
       await postToThread({ toThreadId: "t-1", message: "hi", deliveryId: "same" }, d);
+      closeMessageDb();
       const second = await postToThread({ toThreadId: "t-2", message: "hi", deliveryId: "same" }, d);
       expect(second.status).toBe(409);
       expect(second.body.duplicate).toBeUndefined();
       expect(calls).toHaveLength(1);
     });
 
-    it("posts concurrent calls with one delivery id once, and frees the id when delivery fails", async () => {
+    it("posts concurrent calls once and holds an uncertain delivery after failure", async () => {
       const { calls, deps: d } = deps("sender-race");
       let release!: () => void;
-      const ok = { status: 200, body: { receipts: [{ outcome: "delivered", requestId: "r1" }] } };
+      const ok = { status: 200, body: { receipts: [{ outcome: "queued", requestId: "r1", botId: "bot-b", threadId: "t-1" }] } };
       d.coordinateBots = async (call) => { calls.push(call); await new Promise<void>((done) => { release = done; }); return ok; };
       const first = postToThread({ toThreadId: "t-1", message: "hi", deliveryId: "race" }, d);
       const same = await postToThread({ toThreadId: "t-1", message: "hi", deliveryId: "race" }, d);
       const other = await postToThread({ toThreadId: "t-2", message: "hi", deliveryId: "race" }, d);
+      const changed = await postToThread({ toThreadId: "t-1", message: "changed", deliveryId: "race" }, d);
+      expect(changed.status).toBe(409);
+      expect(changed.body.error).toMatch(/conflict/i);
       release();
       expect((await first).status).toBe(200);
       expect(same.status).toBe(409);
@@ -95,8 +151,79 @@ describe("thread posts", () => {
       d.coordinateBots = async (call) => { calls.push(call); throw new Error("down"); };
       await expect(postToThread({ toThreadId: "t-1", message: "hi", deliveryId: "fails" }, d)).rejects.toThrow("down");
       d.coordinateBots = async (call) => { calls.push(call); return ok; };
-      expect((await postToThread({ toThreadId: "t-1", message: "hi", deliveryId: "fails" }, d)).status).toBe(200);
-      expect(calls).toHaveLength(3);
+      closeMessageDb();
+      const uncertain = await postToThread({ toThreadId: "t-1", message: "hi", deliveryId: "fails" }, d);
+      expect(uncertain.status).toBe(409);
+      expect(uncertain.body.error).toMatch(/unknown/i);
+      expect(calls).toHaveLength(2);
+    });
+
+    it("reconciles a claimed no-wake delivery from its unique durable message after a lost acknowledgement", async () => {
+      const { calls, deps: d } = deps(from.id);
+      const body = { toThreadId: "t-1", message: "saved fixture", deliveryId: "lost-ack" };
+      d.coordinateBots = async call => {
+        calls.push(call);
+        insertMessage(body.toThreadId, row("saved-fixture-id", body.message, body.deliveryId));
+        throw new Error("ack lost");
+      };
+      await expect(postToThread(body, d)).rejects.toThrow("ack lost");
+      closeMessageDb();
+      const recovered = await postToThread(body, d);
+      expect(recovered.status).toBe(200);
+      expect(recovered.body.duplicate).toBe(true);
+      expect((await postToThread(body, d)).body.duplicate).toBe(true);
+      expect(calls).toHaveLength(1);
+      expect(threadPostReceipt(threadPostKey(d.senderId, body.deliveryId))?.acknowledged).toBe(true);
+    });
+
+    it("does not reconcile ambiguous, mismatched, or merely cached message evidence", async () => {
+      for (const kind of ["ambiguous", "wrong-content", "cache-only", "wrong-author", "wake"]) {
+        const sender = from.id;
+        const { calls, deps: d } = deps(sender);
+        const body = { toThreadId: "t-1", message: "expected", deliveryId: "uncertain-" + kind, wake: kind === "wake" };
+        const original = row("id-" + kind, body.message, body.deliveryId);
+        d.coordinateBots = async call => {
+          calls.push(call);
+          if (kind === "cache-only") d.store.messagesFor = () => [original];
+          else {
+            const candidate = kind === "wrong-content" ? row(original.id, "other", body.deliveryId)
+              : kind === "wrong-author" ? { ...original, from: { botId: "other", name: "Other", color: "#123" } } : original;
+            insertMessage(body.toThreadId, candidate);
+            if (kind === "ambiguous") insertMessage(body.toThreadId, { ...original, id: original.id + "-2" });
+          }
+          throw new Error("ack lost");
+        };
+        await expect(postToThread(body, d)).rejects.toThrow("ack lost");
+        closeMessageDb();
+        const result = await postToThread(body, d);
+        expect(result.status, kind).toBe(409);
+        expect(result.body.error, kind).toMatch(/unknown/i);
+        expect(calls, kind).toHaveLength(1);
+        expect(threadPostReceipt(threadPostKey(sender, body.deliveryId))?.acknowledged, kind).toBe(false);
+      }
+    });
+
+    it("fails closed when the durable receipt is malformed", async () => {
+      const { calls, deps: d } = deps("sender-corrupt");
+      const body = { toThreadId: "t-1", message: "hi", deliveryId: "corrupt", wake: true };
+      withCommandReceipt("thread-post.claim", threadPostKey(d.senderId, body.deliveryId), () => "{broken", 1);
+      closeMessageDb();
+      const result = await postToThread(body, d);
+      expect(result.status).toBe(503);
+      expect(result.body.duplicate).toBeUndefined();
+      expect(calls).toHaveLength(0);
+    });
+
+    it("does not acknowledge a receipt for the wrong thread or claim a retry succeeded", async () => {
+      const { calls, deps: d } = deps("sender-wrong-receipt");
+      d.coordinateBots = async call => {
+        calls.push(call);
+        return { status: 200, body: { receipts: [{ outcome: "queued", botId: "bot-b", threadId: "t-2", requestId: "wrong" }] } };
+      };
+      const body = { toThreadId: "t-1", message: "hi", deliveryId: "wrong-receipt", wake: true };
+      expect((await postToThread(body, d)).body.error).toMatch(/unknown/i);
+      expect((await postToThread(body, d)).body.error).toMatch(/unknown/i);
+      expect(calls).toHaveLength(1);
     });
 
     it("keeps the thread a delivered post reached, and not one a refused post named", async () => {

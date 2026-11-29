@@ -214,7 +214,7 @@ export class EventBus {
 
   /** Nothing of this conversation waits for its log, and no append is under way. */
   logQuiet(threadId: string): boolean {
-    return !this.pumping && !this.kickScheduled && !this.queued.some((item) => item.event.threadId === threadId);
+    return !this.pendingText.has(threadId) && !this.pumping && !this.kickScheduled && !this.queued.some((item) => item.event.threadId === threadId);
   }
 
   private flushDisk(): Promise<void> {

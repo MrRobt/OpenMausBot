@@ -968,6 +968,40 @@ describe("§2 admission", () => {
     invariants(w);
   });
 
+  it("records a local admission hold without stalling independent work or replaying the blocked task", async () => {
+    const w = world();
+    const root = beginChief(w);
+    const a = ok(enqueueFrom(w, root, workFor("dev", "Blocked work A")));
+    const b = ok(enqueueFrom(w, root, workFor("qa", "Independent work B")));
+    const refusedChild = ok(enqueueFrom(w, root, workFor("ops", "Forbidden work")));
+    w.runner.setCanStart(a.id, false);
+    w.runner.validateReasons.set(refusedChild.id, "access revoked");
+    w.runner.script(b.id, complete("B completed"));
+    w.rt.end(root.id, { ok: true, text: "" });
+    await drain(w);
+    expect(get(w, a.id)).toMatchObject({ status: "queued", executions: 0 });
+    expect(get(w, b.id)).toMatchObject({ status: "completed", executions: 1 });
+    expect(get(w, refusedChild.id)).toMatchObject({ status: "failed", outcome: "refused", executions: 0 });
+    expect(get(w, root.id).status).toBe("waiting");
+    expect(w.runner.runs(root.id)).toHaveLength(0);
+    expect(w.runner.runs(a.id)).toHaveLength(0);
+    expect(w.runner.runs(b.id)).toHaveLength(1);
+    expect(w.runner.runs(refusedChild.id)).toHaveLength(0);
+    expect(w.store.events(a.id).filter(e => e.kind === "held").map(e => e.detail)).toEqual(["host admission unavailable"]);
+    for (let i = 0; i < 3; i++) w.rt.tick();
+    expect(w.store.events(a.id).filter(e => e.kind === "held")).toHaveLength(1);
+    expect(w.runner.runs(a.id)).toHaveLength(0);
+    invariants(w);
+    w.runner.setCanStart(a.id, true);
+    await drain(w);
+    expect(get(w, a.id)).toMatchObject({ status: "completed", executions: 1 });
+    expect(w.runner.runs(a.id)).toHaveLength(1);
+    expect(w.runner.runs(b.id)).toHaveLength(1);
+    expect(w.runner.runs(root.id)).toHaveLength(1);
+    expect(get(w, root.id).status).toBe("completed");
+    invariants(w);
+  });
+
   it("S21 a child addressed to the parent's own thread waits until the parent's turn ends", async () => {
     const w = world();
     const room = "room-1";
@@ -1873,7 +1907,7 @@ describe("§5 outward / §2 loop guard", () => {
     invariants(u);
   });
 
-  it("R-S10 a host without the port, or one that throws, reruns the cut turn as before; a turn that handed out work is never asked", async () => {
+  it("R-S10 a host without the optional port reruns as before; an unavailable outward lookup blocks replay; a turn that handed out work is never asked", async () => {
     const w = world({}, { outward: false });
     expect(w.runner.outward).toBeUndefined();
     const root = beginChief(w);
@@ -1890,10 +1924,24 @@ describe("§5 outward / §2 loop guard", () => {
     const vroot = beginChief(v);
     v.runner.outward = () => { throw new Error("activity rows locked"); };
     reopen(v);
-    expect(get(v, vroot.id)).toMatchObject({ status: "queued", restart: "rerun", restarts: 1 });
+    expect(get(v, vroot.id)).toMatchObject({ status: "failed", outcome: "interrupted", restarts: 0, executions: 1 });
+    expect(get(v, vroot.id).outcomeDetail).toContain("outward action status is unknown");
+    expect(v.store.events(vroot.id).find(e => e.kind === "restart_reconciled")?.detail).toBe("failed: outward action status unknown");
     expect(v.logs.some((line) => /outward threw/.test(line))).toBe(true);
     await drain(v);
-    expect(get(v, vroot.id).status).toBe("completed");
+    expect(v.runner.runs(vroot.id)).toEqual([]);
+    expect(get(v, vroot.id).status).toBe("failed");
+
+    for (const labels of [undefined, [""], [42]]) {
+      const malformed = world();
+      const malformedRoot = beginChief(malformed);
+      malformed.runner.outward = () => labels as unknown as string[];
+      reopen(malformed);
+      expect(get(malformed, malformedRoot.id)).toMatchObject({ status: "failed", outcome: "interrupted", restarts: 0, executions: 1 });
+      await drain(malformed);
+      expect(malformed.runner.runs(malformedRoot.id)).toEqual([]);
+      invariants(malformed);
+    }
     invariants(v);
 
     const u = world();

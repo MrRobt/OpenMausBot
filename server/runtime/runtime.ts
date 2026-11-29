@@ -1,12 +1,12 @@
 // The store is the only state: tick() is the only place work is admitted or dispatched, and no timer lives here.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { redactSecretsInText } from "../../shared/redact.ts";
 
 import { hostFaultOf, retryCannotFix } from "../host-fault.ts";
 import { composeEnvelope } from "./envelope.ts";
 import { assignmentLevel } from "./level.ts";
 import type { RuntimeStore } from "./store.ts";
-import { answersSender, asking, awaited, childrenSince, settledSince, clip, continuations, CUT_TWICE, duration, isTerminal, loopStop, nextGuard, outwardDetail, ownsConversation, ownThread, path, restartNote, wakeOwner } from "./tree.ts";
+import { answersSender, asking, awaited, childrenSince, settledSince, clip, continuations, CUT_TWICE, duplicateContractConflict, duration, isTerminal, loopStop, nextGuard, outwardDetail, ownsConversation, ownThread, path, restartNote, wakeOwner } from "./tree.ts";
 import { DEFAULT_LIMITS, type Answerer, type Assignment, type Assignee, type Clock, type EndResult, type EnqueueRequest, type EnqueueResult, type EnvelopeNames,
   type EventKind, type InboxItem, type InboxKind, type Level, type Limits, type LiveEdge, type Origin, type Outcome, type Owner,
   type Reply, type Requester, type RunInput, type RunResult, type StatusView, type TurnRunner } from "./types.ts";
@@ -131,6 +131,9 @@ export class Runtime {
           n.status = "waiting"; n.restart = "cut"; n.lastActivityAt = now;
           this.store.update(n, { kind: "restart_reconciled", at: now, detail: "waiting: cut after handing out work" });
           this.touch(n);
+        } else if (outward === null) {
+          this.store.update(n, { kind: "restart_reconciled", at: now, detail: "failed: outward action status unknown" });
+          this.settle(n, "failed", "interrupted", "Interrupted by an OpenMausBot restart; outward action status is unknown. Check the source before retrying.");
         } else if (outward.length > 0) {
           this.store.update(n, { kind: "restart_reconciled", at: now, detail: "failed: outward action done" });
           this.settle(n, "failed", "interrupted", outwardDetail(outward));
@@ -226,6 +229,16 @@ export class Runtime {
     const lineage = parent ? path(this.store, parent) : [];
     const root = lineage[0];
     const target = req.assignee;
+    if (req.postDelivery !== undefined) {
+      const identity = req.postDelivery;
+      const expected = createHash("sha256").update(JSON.stringify([req.brief, true])).digest("hex");
+      if (!parent || mode !== "notify" || (req.reply !== undefined && req.reply !== "none") || req.rework || target.destination.groupId !== undefined ||
+        req.requester.kind !== "bot_turn" || req.requester.botId !== parent.assignee.botId || req.requester.threadId !== parent.assignee.destination.threadId ||
+        !/^[a-f0-9]{64}$/u.test(identity.key) || identity.fingerprint !== expected) {
+        return refuse("Invalid wake post delivery identity");
+      }
+      if (this.store.all({ postDeliveryKey: identity.key }).length) return refuse("Wake post delivery identity already recorded; reconcile the original task");
+    }
     let sameCall = false;
     const ancestors = ownThread(lineage, target, req.ownThread) ? lineage.slice(0, -1) : lineage;
     if (!answersSender(parent, mode, { botId: target.botId, ...target.destination }) && ancestors.some(a => a.assignee.botId === target.botId &&
@@ -234,9 +247,13 @@ export class Runtime {
     }
     if (parent) {
       const siblings = this.store.children(parent.id);
-      const existing = siblings.findLast(c => c.brief === brief && c.mode === mode && c.assignee.botId === target.botId &&
+      const existing = req.postDelivery ? undefined : siblings.findLast(c => !c.postDelivery && c.brief === brief && c.mode === mode && c.assignee.botId === target.botId &&
         c.assignee.destination.threadId === target.destination.threadId && c.assignee.destination.groupId === target.destination.groupId);
-      if (existing && !(req.rework && isTerminal(existing))) return { ok: true, assignment: existing, duplicate: true };
+      if (existing && !(req.rework && isTerminal(existing))) {
+        const conflict = duplicateContractConflict(existing, req.reply ?? (mode === "notify" ? "none" : "resume"), req.doneWhen);
+        if (conflict) return refuse(conflict);
+        return { ok: true, assignment: existing, duplicate: true };
+      }
       if (parent.depth + 1 > this.limits.depth) return refuse(`Assignment depth limit reached (${this.limits.depth})`);
       sameCall = req.fanOut !== undefined && siblings.some(c => c.fanOut === req.fanOut);
       if (!sameCall && unattendedRoot(root) && root?.budgets && (root.budgets.total ?? 0) >= this.limits.totalExecutions) {
@@ -257,6 +274,7 @@ export class Runtime {
       reply: req.reply ?? (mode === "notify" ? "none" : "resume"), brief, ...(req.doneWhen ? { doneWhen: req.doneWhen } : {}),
       status: "queued", level, levelSource: source, executions: 0, restarts: 0, createdAt: now, lastActivityAt: now, result: "",
       rework: Boolean(req.rework), ...(req.approved !== undefined ? { approved: req.approved } : {}),
+      ...(req.postDelivery ? { postDelivery: req.postDelivery } : {}),
       ...(req.batchKey !== undefined ? { batchKey: req.batchKey } : {}), ...(req.fanOut !== undefined ? { fanOut: req.fanOut } : {}), version: 1,
     };
     if (!parent) { node.rootId = node.id; node.budgets = { since: now, requests: 0, executions: 0, wakes: 0 }; }
@@ -416,7 +434,7 @@ export class Runtime {
       if (problem) { this.cancelTree(n, problem, "failed", "refused"); continue; }
       const can = this.safe("canStart", () => this.runner.canStart(n));
       if (can !== true) {
-        if (typeof can === "string") this.held(n.id, can);
+        this.held(n.id, typeof can === "string" && can.trim() ? can : "host admission unavailable");
         continue;
       }
       if (!this.dispatch(n, parent, resumed)) continue;
@@ -894,11 +912,11 @@ export class Runtime {
     }
   }
 
-  private outwardOf(n: Assignment): string[] {
+  private outwardOf(n: Assignment): string[] | null {
     const port = this.runner.outward;
     if (!port) return [];
     const labels = this.safe("outward", () => port.call(this.runner, n));
-    return Array.isArray(labels) ? labels.filter(label => typeof label === "string" && label.trim() !== "") : [];
+    return Array.isArray(labels) && labels.every(label => typeof label === "string" && label.trim() !== "") ? labels : null;
   }
 
   private names(n: Assignment, parent: Assignment | undefined): EnvelopeNames {
