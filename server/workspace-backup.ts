@@ -15,9 +15,10 @@ import { userErrorFields, userErrorThrown } from "./user-errors.ts";
 import { WORKSPACE_BACKUP_CLIENT_KEYS } from "../shared/workspace-backup-client.ts";
 import { INSTRUCTION_FILE, restorePaths, validRelative } from "./workspace-backup-paths.ts";
 import { cjkSearchText } from "./cjk-search.ts";
-import { dataEngineSpillPath, ephemeralWorkspaceTokenPath, excludedWorkspaceAuthPath, managedTaskSkillLink, portableWorkspaceConfig, redownloadedOrgLibraryPath, restoredWorkspaceConfig } from "./workspace-backup-policy.ts";
+import { browserProfileFolder, bytecodeCache, dataEngineSpillPath, ephemeralWorkspaceTokenPath, excludedWorkspaceAuthPath, installedDependencyFolder, managedTaskSkillLink, portableWorkspaceConfig, redownloadedOrgLibraryPath, restoredWorkspaceConfig } from "./workspace-backup-policy.ts";
 import { omittedAsTeamPrivate, routinesWithoutTeamPrivate, stripTeamPrivate, TEAM_PRIVATE_NOTE, teamPrivateAttachments, teamPrivateThreads, withoutTeamPrivate } from "./workspace-backup-team-private.ts";
 import { flushLaterSaves } from "./save-batch.ts";
+import { TaskCreateReceipts } from "./task-create-receipts.ts";
 import { DATA_TABLES, foldLegacySidecars, LEGACY_SIDECARS, LIVE_DATABASE_SIDECARS, SNAPSHOT_DATABASES, snapshotDatabases, tooLargeError } from "./workspace-backup-databases.ts";
 import type { WorkspaceBackupClientState, WorkspaceBackupPrivateMetadata, WorkspaceBackupSummary, WorkspaceLeftBehind } from "../shared/workspace-backup.ts";
 
@@ -68,7 +69,7 @@ const EXCLUSION_NOTES = [
   "Device pairing, server identity, live leases and runtime files (existing destination identities are preserved).",
   "Saved credentials, provider and MCP connections, managed provider login homes and browser login profiles are not transferred. Destination connections are preserved; reconnect on a new device.",
   "Downloaded tools and caches (they can be installed again), and recorded browser step screenshots (export them from a conversation to keep them).",
-  "Installed dependency folders (node_modules) and symbolic links inside conversation work folders; reinstall or recreate them in the project.",
+  "Installed dependency folders (node_modules or Python virtual environments), Python bytecode caches, browser profiles and symbolic links inside conversation work folders; reinstall, sign in again or recreate them in the project.",
   "External project folders, CLI login homes, browser session homes, OS keychains, companion devices and other servers.",
   "VM/container disk layers and remote cloud data; durable files inside this workspace are included.",
   "Waits bots set up: they end within a week, so ask the bot again after restoring.",
@@ -331,6 +332,8 @@ export async function createWorkspaceBackupSnapshot(dataDir: string, options: Cr
   let skippedDependencies = 0;
   let skippedWorkLinks = 0;
   let copiedLinks = 0;
+  const skippedProfiles: string[] = [];
+  const skippedBotLinks: string[] = [];
   try {
     const root = realpathSync(dataDir);
     await snapshotDatabases(root, snapshot);
@@ -351,8 +354,17 @@ export async function createWorkspaceBackupSnapshot(dataDir: string, options: Cr
         if (!validRelative(path)) throw new Error(`Cannot back up a name that cannot be restored on every supported platform, such as one with ":" or "\\", a trailing dot or space, or a Windows device name like CON or AUX; rename it first: ${path}`);
         let source = join(directory, name);
         let stat = lstatSync(source);
-        if (name === "node_modules" && (stat.isDirectory() || stat.isSymbolicLink())) {
+        // A bot folder is the part of the workspace a bot writes by itself: workspaces/<bot>/ and
+        // task-workspaces/<bot>/. What can be rebuilt or carries a sign-in is left out only there; the
+        // person's own files keep the strict rules below.
+        const botFolder = /^(?:task-)?workspaces\/[^/]+\//.test(path);
+        if (installedDependencyFolder(source, name, stat)) {
           skippedDependencies++;
+          continue;
+        }
+        if (botFolder && bytecodeCache(name, stat)) continue;
+        if (botFolder && browserProfileFolder(source, stat)) {
+          skippedProfiles.push(path);
           continue;
         }
         // A link a bot made in a conversation's folder, or in Team files (which a bot may be let to write), is never
@@ -367,9 +379,13 @@ export async function createWorkspaceBackupSnapshot(dataDir: string, options: Cr
         }
         if (stat.isSymbolicLink()) {
           let target: string;
-          try { target = realpathSync(source); } catch { throw new Error(`Cannot back up dangling symbolic link: ${path}`); }
+          try { target = realpathSync(source); } catch {
+            if (botFolder) { skippedBotLinks.push(path); continue; }
+            throw new Error(`Cannot back up dangling symbolic link: ${path}`);
+          }
           const rel = relative(root, target);
           if (rel === ".." || rel.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) || isAbsolute(rel)) {
+            if (botFolder) { skippedBotLinks.push(path); continue; }
             throw new Error(`Cannot back up symbolic link outside the workspace: ${path}`);
           }
           const portableRel = rel.replaceAll("\\", "/");
@@ -425,7 +441,9 @@ export async function createWorkspaceBackupSnapshot(dataDir: string, options: Cr
     };
     walk(root);
     if (skippedLinks) warnings.push(`${skippedLinks} managed skill discovery link(s) were omitted and are recreated by the app.`);
-    if (skippedDependencies) warnings.push(`${skippedDependencies} installed dependency folder(s) (node_modules) were omitted; reinstall them in the project after restoring.`);
+    if (skippedDependencies) warnings.push(`${skippedDependencies} installed dependency folder(s) (node_modules or Python virtual environments) were omitted; reinstall them in the project after restoring.`);
+    if (skippedProfiles.length) warnings.push(`${skippedProfiles.length} browser profile folder(s) in bot folders were left out with their sign-ins, cookies and caches; sign in again after restoring: ${skippedProfiles.join(", ")}.`);
+    if (skippedBotLinks.length) warnings.push(`${skippedBotLinks.length} symbolic link(s) in bot folders were left out because they point to nothing or outside this backup: ${skippedBotLinks.join(", ")}.`);
     if (copiedLinks) warnings.push(`${copiedLinks} symbolic link(s) inside a workspace were saved as copies of what they point to; restoring creates regular files and folders there.`);
     if (skippedWorkLinks) warnings.push(`${skippedWorkLinks} symbolic link(s) in conversation work folders were omitted; what they point to is outside this backup.`);
     const summary: WorkspaceBackupSummary = {
@@ -720,6 +738,12 @@ function prepareRestore(dataDir: string, id: string, manifest: Manifest): string
     const destination = join(prepared, entry.path);
     if (entry.type === "file") copyRegular(join(job, "staged", "data", entry.path), destination);
   }
+  // A snapshot is not an authority over keys this workspace already closed: otherwise an older backup
+  // would reopen a conversation-creation key for a deleted thread. Merged before the rollback copy below,
+  // which reads this tree back, so a failed restore keeps the same closed keys.
+  // The high-water record under .backups is outside every snapshot: restoring an old tree cannot
+  // bring back an open copy of a creation key this machine already closed.
+  TaskCreateReceipts.mergeIntoRestore(dataDir, prepared, { highWater: join(backupRoot(dataDir), "receipt-high-water.json") });
   foldLegacySidecars(prepared);
   const changeJson = (name: string, change: (value: unknown) => void) => {
     const path = join(prepared, name);

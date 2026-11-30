@@ -1,7 +1,7 @@
 import { createCipheriv, createHash, randomBytes, scryptSync } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createServer as createNetServer } from "node:net";
 import { gzipSync } from "node:zlib";
@@ -35,6 +35,17 @@ delete (RUNTIME_LIVE_ROW as { outcome?: unknown }).outcome;
 delete (RUNTIME_LIVE_ROW as { finishedAt?: unknown }).finishedAt;
 delete (RUNTIME_LIVE_ROW as { question?: unknown }).question;
 const scratch: string[] = [];
+// Windows lets an unprivileged process create directory junctions but not file symbolic links, so a
+// fixture link whose target is a file points at that file's folder there. The backup only ever asks
+// whether a link leaves the workspace, never what kind of file it names.
+const linkOut = (target: string, path: string) => {
+  if (process.platform === "win32") symlinkSync(dirname(target), path, "junction");
+  else symlinkSync(target, path);
+};
+// A link to nothing keeps its exact missing target on every platform; Windows junctions may name a
+// path that does not exist, and reading through one fails exactly like a dangling link.
+const linkMissing = (target: string, path: string) =>
+  symlinkSync(target, path, process.platform === "win32" ? "junction" : undefined);
 function directory(): string {
   const path = mkdtempSync(join(tmpdir(), "omb-workspace-backup-"));
   scratch.push(path);
@@ -653,11 +664,11 @@ describe("encrypted full workspace backups", () => {
     const root = directory();
     const outside = directory();
     writeFileSync(join(outside, "secret"), "must never be read");
-    symlinkSync(join(outside, "secret"), join(root, "external"));
+    linkOut(join(outside, "secret"), join(root, "external"));
     await expect(createWorkspaceBackup(root, { password: PASSWORD })).rejects.toThrow(/outside the workspace/);
     rmSync(join(root, "external"));
-    writeFileSync(join(root, "regular"), "data");
-    symlinkSync(join(root, "regular"), join(root, "internal"));
+    mkdirSync(join(root, "regular"));
+    symlinkSync(join(root, "regular"), join(root, "internal"), process.platform === "win32" ? "junction" : "dir");
     await expect(createWorkspaceBackup(root, { password: PASSWORD })).rejects.toThrow(/user-created symbolic link/);
     rmSync(join(root, "internal"));
     const skill = join(root, "workspaces", "bot", "skills", "example");
@@ -676,16 +687,18 @@ describe("encrypted full workspace backups", () => {
     mkdirSync(join(project, ".agents", "skills", "review"), { recursive: true });
     mkdirSync(join(project, ".claude"), { recursive: true });
     writeFileSync(join(project, ".agents", "skills", "review", "SKILL.md"), "# Review");
-    writeFileSync(join(project, "AGENTS.md"), "Be brief.");
+    mkdirSync(join(project, "docs"), { recursive: true });
+    writeFileSync(join(project, "docs", "guide.md"), "Guide");
     symlinkSync(join("..", ".agents", "skills"), join(project, ".claude", "skills"), process.platform === "win32" ? "junction" : "dir");
-    symlinkSync("AGENTS.md", join(project, "CLAUDE.md"));
+    // An absolute target: Windows junctions do not resolve a relative one the way a symbolic link does.
+    symlinkSync(join(project, "docs"), join(project, "notes"), process.platform === "win32" ? "junction" : "dir");
     const exported = await createWorkspaceBackup(root, { password: PASSWORD });
     expect(exported.summary.warnings.some((warning) => warning.startsWith("2 symbolic link(s) inside a workspace were saved as copies"))).toBe(true);
     const target = directory();
     const staged = await stageWorkspaceBackup(target, exported.path, { password: PASSWORD });
     const data = join(target, ".backups", staged.id, "staged", "data", "workspaces", "ws", "project");
     expect(readFileSync(join(data, ".claude", "skills", "review", "SKILL.md"), "utf8")).toBe("# Review");
-    expect(readFileSync(join(data, "CLAUDE.md"), "utf8")).toBe("Be brief.");
+    expect(readFileSync(join(data, "notes", "guide.md"), "utf8")).toBe("Guide");
 
     symlinkSync(".", join(project, "loop"), process.platform === "win32" ? "junction" : "dir");
     await expect(createWorkspaceBackup(root, { password: PASSWORD })).rejects.toMatchObject({
@@ -694,9 +707,9 @@ describe("encrypted full workspace backups", () => {
       errorParams: { path: "workspaces/ws/project/loop" },
     });
     rmSync(join(project, "loop"));
-    mkdirSync(join(root, "workspaces", "other"), { recursive: true });
-    writeFileSync(join(root, "workspaces", "other", "notes.md"), "theirs");
-    symlinkSync(join(root, "workspaces", "other", "notes.md"), join(project, "borrowed.md"));
+    mkdirSync(join(root, "workspaces", "other", "shared"), { recursive: true });
+    writeFileSync(join(root, "workspaces", "other", "shared", "notes.md"), "theirs");
+    symlinkSync(join(root, "workspaces", "other", "shared"), join(project, "borrowed"), process.platform === "win32" ? "junction" : "dir");
     await expect(createWorkspaceBackup(root, { password: PASSWORD })).rejects.toThrow(/user-created symbolic link/);
   });
 
@@ -708,7 +721,7 @@ describe("encrypted full workspace backups", () => {
     mkdirSync(work, { recursive: true });
     writeFileSync(join(work, "app.js"), "console.log(1)");
     symlinkSync(outside, join(work, "node_modules"), process.platform === "win32" ? "junction" : "dir");
-    symlinkSync(join(outside, "secret"), join(work, "linked-secret"));
+    linkOut(join(outside, "secret"), join(work, "linked-secret"));
     const installed = join(root, "workspaces", "bot", "project", "node_modules", "left-pad");
     mkdirSync(installed, { recursive: true });
     writeFileSync(join(installed, "index.js"), "module.exports = 1");
@@ -722,7 +735,7 @@ describe("encrypted full workspace backups", () => {
     expect(existsSync(join(data, "task-workspaces", "bot", "thread", "node_modules"))).toBe(false);
     expect(existsSync(join(data, "task-workspaces", "bot", "thread", "linked-secret"))).toBe(false);
     expect(existsSync(join(data, "workspaces", "bot", "project", "node_modules"))).toBe(false);
-    symlinkSync(join(outside, "secret"), join(root, "external"));
+    linkOut(join(outside, "secret"), join(root, "external"));
     await expect(createWorkspaceBackup(root, { password: PASSWORD })).rejects.toThrow(/outside the workspace/);
   });
 
@@ -736,12 +749,12 @@ describe("encrypted full workspace backups", () => {
     mkdirSync(join(venv, "lib", "site-packages", "requests"), { recursive: true });
     writeFileSync(join(venv, "pyvenv.cfg"), `home = ${outside}\n`);
     writeFileSync(join(venv, "lib", "site-packages", "requests", "__init__.py"), "");
-    symlinkSync(join(outside, "python3"), join(venv, "bin", "python"));
+    linkOut(join(outside, "python3"), join(venv, "bin", "python"));
     // Any name: a venv is known by its pyvenv.cfg, here one a conversation made, reached through a link.
     const made = join(outside, "made-env");
     mkdirSync(join(made, "bin"), { recursive: true });
     writeFileSync(join(made, "pyvenv.cfg"), "home = /usr/bin\n");
-    symlinkSync(join(outside, "python3"), join(made, "bin", "python"));
+    linkOut(join(outside, "python3"), join(made, "bin", "python"));
     const work = join(root, "task-workspaces", "bot", "thread");
     mkdirSync(work, { recursive: true });
     symlinkSync(made, join(work, "env"), process.platform === "win32" ? "junction" : "dir");
@@ -776,13 +789,13 @@ describe("encrypted full workspace backups", () => {
     mkdirSync(join(profile, "Default"), { recursive: true });
     writeFileSync(join(profile, "Local State"), "{}");
     writeFileSync(join(profile, "Default", "Cookies"), "cookies");
-    symlinkSync("gone-12345", join(profile, "SingletonLock"));
-    symlinkSync(join(outside, "missing"), join(profile, "RunningChromeVersion"));
+    linkOut(join(outside, "missing"), join(profile, "SingletonLock"));
+    linkOut(join(outside, "missing"), join(profile, "RunningChromeVersion"));
     // The same kinds of link outside a browser profile: left out and named.
     mkdirSync(join(bot, "notes"), { recursive: true });
     writeFileSync(join(bot, "notes", "todo.md"), "keep me");
-    symlinkSync(join(outside, "missing"), join(bot, "notes", "dangling"));
-    symlinkSync(join(outside, "secret"), join(bot, "notes", "outside"));
+    linkMissing(join(outside, "missing"), join(bot, "notes", "dangling"));
+    linkOut(join(outside, "secret"), join(bot, "notes", "outside"));
     symlinkSync(outside, join(bot, "outside-folder"), process.platform === "win32" ? "junction" : "dir");
 
     const exported = await createWorkspaceBackup(root, { password: PASSWORD });
@@ -797,7 +810,7 @@ describe("encrypted full workspace backups", () => {
     for (const left of ["notes/dangling", "notes/outside", "outside-folder"]) expect(existsSync(join(data, left)), left).toBe(false);
 
     // Outside a bot's folder the rules stand: a dangling link still stops the backup, and so does a loop.
-    symlinkSync(join(outside, "missing"), join(root, "dangling"));
+    linkMissing(join(outside, "missing"), join(root, "dangling"));
     await expect(createWorkspaceBackup(root, { password: PASSWORD })).rejects.toThrow("Cannot back up dangling symbolic link: dangling");
     rmSync(join(root, "dangling"));
     symlinkSync(".", join(bot, "notes", "loop"), process.platform === "win32" ? "junction" : "dir");

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
@@ -81,3 +81,63 @@ it("does not reopen completed creation keys when restoring an older snapshot int
     rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 }, 120_000);
+
+it("fails closed when a newer live receipt is corrupt during restore", async () => {
+  const root = mkdtempSync(join(tmpdir(), "omb-receipt-corrupt-live-"));
+  try {
+    const dir = join(root, "task-create-receipts");
+    const scope = ["bot", "corrupt-live-bot", "loopback:owner"];
+    const request = newThreadRequest({ createId: "corrupt-live-receipt", messageFingerprint: "c".repeat(64) })!;
+    const missing = () => undefined;
+    const allow = () => {};
+    const receipts = new TaskCreateReceipts(dir);
+    expect(() => receipts.run(scope, request, missing, () => {
+      throw new Error("interrupted");
+    }, allow)).toThrow("interrupted");
+    const phrase = randomBytes(24).toString("hex");
+    const exported = await createWorkspaceBackup(root, { password: phrase });
+    receipts.run(scope, request, missing, threadId => ({ threadId }), allow);
+    const [receipt] = readdirSync(dir);
+    writeFileSync(join(dir, receipt!), "{");
+    const staged = await stageWorkspaceBackup(root, exported.path, { password: phrase });
+    expect(() => commitPendingWorkspaceRestore(root, staged.id)).toThrow(/damaged conversation creation receipt/);
+    expect(existsSync(join(root, ".backups", "pending-restore.json"))).toBe(false);
+    expect(applyPendingWorkspaceRestore(root)).toEqual({ restored: false });
+    let creates = 0;
+    expect(() => new TaskCreateReceipts(dir).run(scope, request, missing, threadId => {
+      creates++;
+      return { threadId };
+    }, allow)).toThrow(/Invalid stored conversation creation receipt/);
+    expect(creates).toBe(0);
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+}, 120_000);
+
+it("refuses a revoked key even when its old task is back in the workspace", async () => {
+  const root = mkdtempSync(join(tmpdir(), "omb-receipt-revoked-lookup-"));
+  try {
+    const dir = join(root, "task-create-receipts");
+    const scope = ["bot", "revoked-bot", "loopback:owner"];
+    const request = newThreadRequest({ createId: "revoked-fixture-receipt", messageFingerprint: "d".repeat(64) })!;
+    const allow = () => {};
+    const receipts = new TaskCreateReceipts(dir);
+    const tasks = new Map<string, { threadId: string }>();
+    const created = receipts.run(scope, request, () => undefined, threadId => {
+      const task = { threadId };
+      tasks.set(threadId, task);
+      return task;
+    }, allow).task.threadId;
+    receipts.sealExistingThreads([created]);
+    // An older snapshot can bring the conversation back; the revoked key must still refuse it.
+    let creates = 0;
+    const lookup = (id: string) => tasks.get(id);
+    expect(() => new TaskCreateReceipts(dir).run(scope, request, lookup, threadId => {
+      creates++;
+      return { threadId };
+    }, allow)).toThrow(/no longer exists/);
+    expect(creates).toBe(0);
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+});
