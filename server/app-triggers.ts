@@ -486,7 +486,13 @@ export class AppTriggerManager {
   runRefusal(id: string): string | null {
     if (this.unreadable || !this.persistedStateCurrent()) return "Saved app automations cannot be trusted. Repair the saved file and restart before running this automation.";
     const trigger = this.triggers.find((candidate) => candidate.id === id);
-    return trigger && !this.botMayUse(trigger.botId, trigger.app, trigger.accountId) ? QUEUED_RUN_REFUSED : null;
+    if (trigger) return !this.botMayUse(trigger.botId, trigger.app, trigger.accountId) ? QUEUED_RUN_REFUSED : null;
+    // A queued run whose automation was deleted must not start. The durable tombstone is the proof;
+    // an id that never existed is still left alone (callers may pass ids that aren't app automations).
+    if (this.deleted.some((entry) => entry.trigger.id === id && entry.at >= this.now() - RESTORE_WINDOW_MS)) {
+      return "The automation was deleted and no longer exists; this run cannot start.";
+    }
+    return null;
   }
 
   /** A test event marked as one, sent through the service's real queue when the automation has its copy there. */

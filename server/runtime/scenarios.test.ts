@@ -1907,7 +1907,7 @@ describe("§5 outward / §2 loop guard", () => {
     invariants(u);
   });
 
-  it("R-S10 a host without the optional port reruns as before; an unavailable outward lookup blocks replay; a turn that handed out work is never asked", async () => {
+  it("R-S10 a host without the optional port reruns as before; an unavailable outward lookup blocks replay; a turn that handed out work still has its own outward checked", async () => {
     const w = world({}, { outward: false });
     expect(w.runner.outward).toBeUndefined();
     const root = beginChief(w);
@@ -1954,10 +1954,15 @@ describe("§5 outward / §2 loop guard", () => {
     await flush();
     expect(get(u, child.id).status).toBe("running");
     reopen(u);
-    expect(get(u, uroot.id)).toMatchObject({ status: "waiting", restart: "cut" });
-    expect(u.runner.callsOf("outward").map((c) => c.id)).toEqual([child.id]);
+    // Handing work out does not prove the parent did nothing outward before it: its own recorded
+    // action stops the automatic replay even though the child keeps running.
+    expect(get(u, uroot.id)).toMatchObject({ status: "failed", outcome: "interrupted" });
+    expect(get(u, uroot.id).outcomeDetail).toMatch(/already pushed \(git push\)/);
+    expect(u.store.events(uroot.id).filter((e) => e.kind === "restart_reconciled").at(-1)?.detail).toBe("failed: outward action done");
+    expect(u.runner.callsOf("outward").map((c) => c.id)).toEqual([child.id, uroot.id]);
     await drain(u);
-    expect(get(u, uroot.id).status).toBe("completed");
+    expect(get(u, child.id).status).toBe("completed");
+    expect(get(u, uroot.id).status).toBe("failed");
     invariants(u);
   });
 

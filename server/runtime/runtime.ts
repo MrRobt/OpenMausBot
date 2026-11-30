@@ -55,6 +55,8 @@ const BRIEF_MAX = 12_000;
 const RESULT_MAX = 12_000;
 const STOPPED_WITH_REQUEST = "Stopped with the request it was for";
 const DETAIL_MAX = 400;
+/** Ticks a settlement the store refused is retried on; past them it is dropped, so the tree's own expiry ends it. */
+const SETTLE_RETRIES = 5;
 /** progress() runs once per runtime event; lastActivityAt catches up at this cadence, not per event. */
 export const PROGRESS_WRITE_MS = 10_000;
 
@@ -84,7 +86,11 @@ export class Runtime {
   private readonly turns = new Map<string, LiveTurn>();
   private readonly rootActivity = new Map<string, number>();
   private readonly heldFor = new Map<string, string>();
+  /** A persisted hold whose host notification still needs to succeed. */
+  private readonly pendingHeld = new Map<string, { why: string; batch: Map<string, Assignment> | null }>();
   private readonly reportDue = new Set<string>();
+  /** Results whose SQLite settlement threw: retried each tick, deleted only once the transition commits. */
+  private readonly pendingSettlements = new Map<string, { live: LiveTurn | undefined; result: RunResult; executions: number; attempts: number }>();
   private batch: Map<string, Assignment> | null = null;
   private lastThrew = false;
   private readonly rerunGapMs: number;
@@ -126,11 +132,22 @@ export class Runtime {
         const carried = n.carrying ?? [];
         let stop: string | null;
         const handedOut = childrenSince(this.store, n).length > 0;
-        const outward = handedOut ? [] : this.outwardOf(n);
+        // Handing work out does not prove the parent's own turn did nothing outward before it: a
+        // parent resumed into its children's results would replay that unknown action. Ask the same
+        // port for every interrupted turn; only a provably empty answer lets a parent wait.
+        const outward = this.outwardOf(n);
         if (handedOut) {
-          n.status = "waiting"; n.restart = "cut"; n.lastActivityAt = now;
-          this.store.update(n, { kind: "restart_reconciled", at: now, detail: "waiting: cut after handing out work" });
-          this.touch(n);
+          if (outward === null) {
+            this.store.update(n, { kind: "restart_reconciled", at: now, detail: "failed: outward action status unknown" });
+            this.settle(n, "failed", "interrupted", "Interrupted by an OpenMausBot restart; outward action status is unknown. Check the source before retrying.");
+          } else if (outward.length > 0) {
+            this.store.update(n, { kind: "restart_reconciled", at: now, detail: "failed: outward action done" });
+            this.settle(n, "failed", "interrupted", outwardDetail(outward));
+          } else {
+            n.status = "waiting"; n.restart = "cut"; n.lastActivityAt = now;
+            this.store.update(n, { kind: "restart_reconciled", at: now, detail: "waiting: cut after handing out work" });
+            this.touch(n);
+          }
         } else if (outward === null) {
           this.store.update(n, { kind: "restart_reconciled", at: now, detail: "failed: outward action status unknown" });
           this.settle(n, "failed", "interrupted", "Interrupted by an OpenMausBot restart; outward action status is unknown. Check the source before retrying.");
@@ -199,7 +216,9 @@ export class Runtime {
     try {
       this.withBatch(() => this.finishTurn(n, outcome, live));
     } catch (error) {
-      this.log(`end(${rootId}) failed: ${String(error)}`);
+      // The same loss as turnEnded: keep the outcome and settle it on a later tick.
+      this.pendingSettlements.set(rootId, { live, result: outcome, executions: n.executions, attempts: 0 });
+      this.log(`end(${rootId}) failed, will retry: ${String(error)}`);
     }
   }
 
@@ -226,6 +245,7 @@ export class Runtime {
     if (parent && parent.status !== "running") return refuse("The requesting turn is not running");
     const brief = clip(req.brief, BRIEF_MAX);
     const mode = req.mode ?? "work";
+    const reply = req.reply ?? (mode === "notify" ? "none" : "resume");
     const lineage = parent ? path(this.store, parent) : [];
     const root = lineage[0];
     const target = req.assignee;
@@ -241,7 +261,9 @@ export class Runtime {
     }
     let sameCall = false;
     const ancestors = ownThread(lineage, target, req.ownThread) ? lineage.slice(0, -1) : lineage;
-    if (!answersSender(parent, mode, { botId: target.botId, ...target.destination }) && ancestors.some(a => a.assignee.botId === target.botId &&
+    // Work that would wait on an ancestor's completion closes the wait cycle the delegation already opened; a reply
+    // that cannot wait on it (none, poll) cannot, so an ancestor may take it.
+    if (!answersSender(parent, mode, { botId: target.botId, ...target.destination }) && reply === "resume" && ancestors.some(a => a.assignee.botId === target.botId &&
       (!a.assignee.destination.groupId || !target.destination.groupId || a.assignee.destination.groupId === target.destination.groupId))) {
       return refuse("Cannot assign work back to an ancestor; results return automatically");
     }
@@ -271,7 +293,7 @@ export class Runtime {
     const node: Assignment = {
       id: randomUUID(), rootId: parent ? parent.rootId : "", ...(parent ? { parentId: parent.id } : {}), depth: parent ? parent.depth + 1 : 0,
       origin: root ? root.origin : req.origin, requester: req.requester, assignee: target, mode,
-      reply: req.reply ?? (mode === "notify" ? "none" : "resume"), brief, ...(req.doneWhen ? { doneWhen: req.doneWhen } : {}),
+      reply, brief, ...(req.doneWhen ? { doneWhen: req.doneWhen } : {}),
       status: "queued", level, levelSource: source, executions: 0, restarts: 0, createdAt: now, lastActivityAt: now, result: "",
       rework: Boolean(req.rework), ...(req.approved !== undefined ? { approved: req.approved } : {}),
       ...(req.postDelivery ? { postDelivery: req.postDelivery } : {}),
@@ -332,6 +354,8 @@ export class Runtime {
   }
 
   private tickBody(): void {
+    // First: settle any result the store refused earlier, before the windows below read it as stalled.
+    this.retrySettlements();
     const now = this.clock.now();
     const mono = this.clock.monotonic();
     const live = this.store.all({ nonTerminal: true });
@@ -367,7 +391,7 @@ export class Runtime {
       const anchor = Math.max(this.since(root.lastActivityAt), this.rootActivity.get(rootId) ?? 0);
       if (now - anchor <= this.limits.stallMs) continue;
       const tree = this.store.all({ rootId });
-      if (tree.some(n => n.status === "needs_input" || (n.status === "queued" && (n.continuation !== undefined || this.away(n))) || (n.status === "running" && this.away(n)))) continue;
+      if (tree.some(n => n.status === "needs_input" || (n.status === "queued" && (n.continuation !== undefined || this.away(n))) || (n.status === "running" && this.away(n))) || tree.some(n => this.pendingSettlements.has(n.id))) continue;
       if (now - Math.max(anchor, ...tree.map(n => this.heldAway.get(n.id) ?? 0)) <= this.limits.stallMs) continue;
       this.store.update(root, { kind: "stalled", at: now, detail: `no progress for ${duration(now - anchor)}` });
       this.cancelTree(root, `no progress for ${duration(this.limits.stallMs)}`, "failed", "stalled");
@@ -528,14 +552,45 @@ export class Runtime {
 
   /** Only the live handle's result settles the node: an ended, cancelled or stalled turn has no handle. */
   private turnEnded(id: string, live: LiveTurn, result: RunResult): void {
+    let executions: number | undefined;
     try {
       if (this.turns.get(id) !== live) return;
       const n = this.store.get(id);
       if (!n || n.status !== "running") return;
       if (this.closing && result.kind === "failed") return;
+      executions = n.executions;
       this.withBatch(() => this.finishTurn(n, result, live));
     } catch (error) {
-      this.log(`settling ${id} failed: ${String(error)}`);
+      // The completed result exists only here: keep it and settle from it on a later tick, instead of
+      // leaving the node running with no live turn and nothing left to settle it.
+      if (executions !== undefined) this.pendingSettlements.set(id, { live, result, executions, attempts: 0 });
+      this.log(`settling ${id} failed${executions !== undefined ? ", will retry" : ""}: ${String(error)}`);
+    }
+  }
+
+  /** Settles a node from the result it ended with: the pending record is dropped only once the transition commits,
+   * or the node is gone. While one is pending the node is exempt from the tree's inactivity expiry (tickBody). */
+  private retrySettlements(): void {
+    if (this.pendingSettlements.size === 0) return;
+    for (const [id, pending] of this.pendingSettlements) {
+      const n = this.store.get(id);
+      // Only a still-running node may take the stored result: a node that left
+      // running some other way (needs_input, cancelled tree) must not have a
+      // stale settlement replayed onto it.
+      // A node dispatched again since is running another turn: the stored result is not that turn's.
+      if (!n || isTerminal(n) || n.status !== "running" || n.executions !== pending.executions) {
+        this.pendingSettlements.delete(id);
+        continue;
+      }
+      try {
+        this.withBatch(() => this.finishTurn(n, pending.result, pending.live));
+        this.pendingSettlements.delete(id);
+      } catch (error) {
+        pending.attempts += 1;
+        const giveUp = pending.attempts >= SETTLE_RETRIES;
+        if (giveUp) this.pendingSettlements.delete(id);
+        this.log(`settling ${id} failed again, ${giveUp ? `giving up after ${SETTLE_RETRIES} retries` : "still pending"}: ${String(error)}`);
+      }
     }
   }
 
@@ -625,8 +680,25 @@ export class Runtime {
   held(id: string, why: string): void {
     const n = this.store.get(id);
     if (!n || isTerminal(n) || this.heldFor.get(id) === why) return;
-    this.heldFor.set(id, why);
+    const batch = this.batch;
+    const pending = this.pendingHeld.get(id);
+    if (pending?.why === why) {
+      pending.batch = batch;
+      if (batch) this.touch(n);
+      else if (this.touch(n)) this.commitHeld(id, why);
+      return;
+    }
     this.store.update(n, { kind: "held", at: this.clock.now(), detail: clip(why, DETAIL_MAX) });
+    this.pendingHeld.set(id, { why, batch });
+    if (batch) this.touch(n);
+    else if (this.touch(n)) this.commitHeld(id, why);
+  }
+
+  private commitHeld(id: string, why: string): void {
+    const pending = this.pendingHeld.get(id);
+    if (pending?.why !== why) return;
+    this.heldFor.set(id, why);
+    this.pendingHeld.delete(id);
   }
 
   /** The host saw activity on this running turn: its stall window restarts, and lastActivityAt
@@ -941,14 +1013,18 @@ export class Runtime {
     try {
       return fn();
     } finally {
-      const rows = [...this.batch.values()];
+      const batch = this.batch;
+      const rows = [...batch.values()];
       this.batch = null;
-      if (rows.length) this.safe("changed", () => this.runner.changed(rows));
+      const notified = rows.length > 0 && this.safe("changed", () => { this.runner.changed(rows); return true; }) === true;
+      if (notified) {
+        for (const [id, pending] of this.pendingHeld) if (pending.batch === batch) this.commitHeld(id, pending.why);
+      }
     }
   }
 
-  private touch(...rows: Assignment[]): void {
-    if (this.batch) { for (const row of rows) this.batch.set(row.id, row); return; }
-    this.safe("changed", () => this.runner.changed(rows));
+  private touch(...rows: Assignment[]): boolean {
+    if (this.batch) { for (const row of rows) this.batch.set(row.id, row); return true; }
+    return this.safe("changed", () => { this.runner.changed(rows); return true; }) === true;
   }
 }

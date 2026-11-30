@@ -22,6 +22,14 @@ import { resetUsageTotalsForTests } from "./usage-caps.ts";
 import { appendUsage, flushUsageLedger } from "./usage-ledger.ts";
 
 const dirs: string[] = [];
+
+// A test that changes TZ must restore an actual zone, not `undefined`: on this
+// runner `delete process.env.TZ` leaves V8's cached offset at the last zone the
+// test set, so later local-date assertions read a different zone than the
+// timestamps captured at module load (a one-day drift). Pin the ambient zone
+// explicitly before stubbing, so every cleanup goes through an assignment.
+const ambientZone = () => process.env.TZ || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+
 /** Runs that were made to start: a `missed` row that only counts skipped occurrences is left out. */
 const realRuns = (runs: RoutineRun[]) => runs.filter((run) => !run.skipped);
 
@@ -170,6 +178,25 @@ describe("bounded scheduled overlap and run health", () => {
     await expect.poll(() => h.started.length).toBe(2);
     expect(h.manager.listRuns().filter(run => run.status === "running")).toHaveLength(1);
     expect(h.manager.listRuns().filter(run => run.status === "queued")).toHaveLength(0);
+  });
+
+  it("holds the next scheduled occurrence while a finished run's thread works a follow-up", async () => {
+    const h = harness(start);
+    const live = new Set<string>();
+    h.options.turnLive = (run) => live.has(run.threadId ?? "");
+    h.manager.create(input());
+    h.setNow(start + 5 * 60_000); await h.manager.tick();
+    finish(h, "thread-1", true);
+    expect(h.manager.listRuns()[0].status).toBe("completed");
+    // The person's follow-up keeps the finished run's conversation busy.
+    live.add("thread-1");
+    h.setNow(start + 10 * 60_000); await h.manager.tick();
+    h.setNow(start + 15 * 60_000); await h.manager.tick();
+    expect(h.started).toHaveLength(1);
+    expect(realRuns(h.manager.listRuns()).map(run => run.status).sort()).toEqual(["completed", "queued"]);
+    live.delete("thread-1");
+    await h.manager.tick();
+    expect(h.started.map(turn => turn.threadId)).toEqual(["thread-1", "thread-2"]);
   });
 
   it("does not let queue mode accumulate work when the bot is busy before its first run", async () => {
@@ -724,6 +751,7 @@ describe("a run waiting on an approval nobody is there to give", () => {
 });
 
 it("names a new routine thread with the local dispatch date and time", async () => {
+  process.env.TZ = ambientZone(); // make unstub restore a value, not a delete
   vi.stubEnv("TZ", "UTC");
   const at = Date.parse("2026-10-01T21:26:00Z");
   const h = harness(at);
@@ -1250,7 +1278,7 @@ describe("nextOccurrence", () => {
   });
 
   it("keeps elapsed cadence while honoring local windows across DST changes", () => {
-    const previousTimezone = process.env.TZ;
+    const previousTimezone = process.env.TZ || ambientZone(); // restore a value, never a delete
     process.env.TZ = "America/New_York";
     try {
       const spring: RoutineSchedule = { type: "interval", everyMinutes: 30,
@@ -2577,6 +2605,7 @@ describe("RoutineManager", () => {
   });
 
   it("queues behind a busy room goal, then dispatches it into a detached room task", async () => {
+    process.env.TZ = ambientZone(); // make unstub restore a value, not a delete
     vi.stubEnv("TZ", "UTC");
     const h = harness();
     h.setGoal("busy");
