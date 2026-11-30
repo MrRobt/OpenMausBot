@@ -231,6 +231,8 @@ export async function waitVerb(ctx: VerbContext): Promise<VerbOutcome> {
   const rawSince = flag(ctx.flags, "since");
   const since = rawSince === undefined ? undefined : parseCount(rawSince, "--since", 0, Number.MAX_SAFE_INTEGER, 0);
   waitPolicy(ctx);
+  const out = flag(ctx.flags, "export")?.trim();
+  if (out) exportFolder(out, ctx.flags.force === true);
   const target = await resolveTarget(ctx, ctx.positionals[0]);
   const client = await ctx.client();
   let waited: Waited;
@@ -241,7 +243,18 @@ export async function waitVerb(ctx: VerbContext): Promise<VerbOutcome> {
     if (ctx.signal.aborted) throw interrupted(watching);
     throw error;
   }
-  const { human } = report(waited, waited.result.taskId);
-  // control-omb and MCP read the tool's own result: keep it as it came.
-  return { result: waited.stopped ? { ...waited.result, stopped: waited.stopped } : waited.result, exitCode: waited.exitCode, human };
+  const threadId = waited.result.taskId;
+  const { human } = report(waited, threadId);
+  // Keep the original wait contract for callers that do not request export.
+  const result = waited.stopped ? { ...waited.result, stopped: waited.stopped } : waited.result;
+  if (!out) return { result, exitCode: waited.exitCode, human };
+  let exported: Rec;
+  try {
+    exported = await exportJob(client, { threadId, out, since: since ?? watching.since, force: ctx.flags.force === true }, ctx.output);
+  } catch (error) {
+    exported = { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+  human.push(exported.ok === false ? `Export failed: ${exported.error}` : `Exported to ${exported.out} (${exported.files?.length ?? 0} files, ${exported.transcripts?.length ?? 0} transcripts).`);
+  const exitCode = exported.ok === false && waited.exitCode === EXIT.done ? EXIT.failed : waited.exitCode;
+  return { result: { ...result, ok: exitCode === EXIT.done, exitCode, threadId, export: exported }, exitCode, human };
 }

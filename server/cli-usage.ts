@@ -23,7 +23,7 @@ export const HEADLESS_USAGE = `Drive a running workspace (scripts, CI, other age
   openmausbot bots | channels | models  your bots, your rooms, the engines and their models
   openmausbot run BOT "do this"         give a bot one job and wait until it and every teammate it asked are done
   openmausbot send BOT "text"           send one message and return at once
-  openmausbot wait BOT                  wait on work already running
+  openmausbot wait BOT [--export DIR]   wait on work already running and optionally export its deliverables
   openmausbot messages BOT              the latest messages of a conversation
   openmausbot interrupt BOT [--tree]    press Stop (--tree: and every teammate on its job)
   openmausbot export BOT --out DIR      write a job's transcripts, files and screens to DIR

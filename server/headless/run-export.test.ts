@@ -78,6 +78,38 @@ it.each([false, true])("reports a failed export after a completed job (programma
   expect(exports).toBe(1);
 });
 
+it("exports deliverables from an already-running job without sending it again", async () => {
+  refuseExport = false;
+  const out = join(dir, String(sequence++));
+  const stdout: string[] = [];
+  const code = await runHeadless(["wait", "--thread", "t1", "--since", "1000", "--export", out, "--json"], {
+    env: { OPENMAUSBOT_URL: origin },
+    io: { out: (text) => stdout.push(text), err: () => undefined, readStdin: async () => "" },
+  });
+  expect(code).toBe(0);
+  expect(JSON.parse(stdout.join("\n"))).toMatchObject({ ok: true, exitCode: 0, state: "completed", export: { ok: true } });
+  expect(JSON.parse(readFileSync(join(out, "manifest.json"), "utf8"))).toMatchObject({ ok: true, threadId: "t1" });
+  expect(sends).toBe(0);
+  expect(exports).toBe(1);
+});
+
+it.each([["completed", 1], ["needs-input", 3], ["failed", 1]] as const)(
+  "reports collection failure for a %s job without dispatching another task",
+  async (jobState, expectedCode) => {
+    state = jobState;
+    const out = join(dir, String(sequence++));
+    const stdout: string[] = [];
+    const code = await runHeadless(["wait", "--thread", "t1", "--since", "1000", "--export", out, "--json"], {
+      env: { OPENMAUSBOT_URL: origin },
+      io: { out: (text) => stdout.push(text), err: () => undefined, readStdin: async () => "" },
+    });
+    expect(code).toBe(expectedCode);
+    expect(JSON.parse(stdout.join("\n"))).toMatchObject({ ok: false, exitCode: expectedCode, state: jobState, export: { ok: false } });
+    expect(sends).toBe(0);
+    expect(exports).toBe(1);
+  },
+);
+
 it("keeps a completed run successful when its export is written", async () => {
   refuseExport = false;
   const { code, result, out } = await run();

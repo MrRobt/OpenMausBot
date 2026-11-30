@@ -108,7 +108,7 @@ const VERBS: Record<string, { options: ParseArgsOptionsConfig; positionals: numb
       "send-id": { type: "string" } },
     positionals: 2,
   },
-  wait: { options: { ...TARGET, ...WAITING, for: { type: "string" }, since: { type: "string" } }, positionals: 1 },
+  wait: { options: { ...TARGET, ...WAITING, for: { type: "string" }, since: { type: "string" }, export: { type: "string" }, force: { type: "boolean" } }, positionals: 1 },
   interrupt: { options: { ...TARGET, tree: { type: "boolean" }, "dry-run": { type: "boolean" } }, positionals: 1 },
   "new-bot": {
     options: { name: { type: "string" }, title: { type: "string" }, team: { type: "string" }, section: { type: "string" },
