@@ -87,7 +87,7 @@ it("exports deliverables from an already-running job without sending it again", 
     io: { out: (text) => stdout.push(text), err: () => undefined, readStdin: async () => "" },
   });
   expect(code).toBe(0);
-  expect(JSON.parse(stdout.join("\n"))).toMatchObject({ ok: true, exitCode: 0, state: "completed", export: { ok: true } });
+  expect(JSON.parse(stdout.join("\n"))).toMatchObject({ ok: true, exitCode: 0, state: "completed", threadId: "t1", since: 1000, reply: { text: "The report is ready.", files: [] }, export: { ok: true } });
   expect(JSON.parse(readFileSync(join(out, "manifest.json"), "utf8"))).toMatchObject({ ok: true, threadId: "t1" });
   expect(sends).toBe(0);
   expect(exports).toBe(1);

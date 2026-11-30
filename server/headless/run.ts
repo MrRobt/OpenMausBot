@@ -244,7 +244,9 @@ export async function waitVerb(ctx: VerbContext): Promise<VerbOutcome> {
     throw error;
   }
   const threadId = waited.result.taskId;
-  const { human } = report(waited, threadId);
+  const { result: receipt, human } = report(waited, threadId, {
+    ...(watching.since !== undefined ? { since: watching.since } : {}),
+  });
   // Keep the original wait contract for callers that do not request export.
   const result = waited.stopped ? { ...waited.result, stopped: waited.stopped } : waited.result;
   if (!out) return { result, exitCode: waited.exitCode, human };
@@ -256,5 +258,5 @@ export async function waitVerb(ctx: VerbContext): Promise<VerbOutcome> {
   }
   human.push(exported.ok === false ? `Export failed: ${exported.error}` : `Exported to ${exported.out} (${exported.files?.length ?? 0} files, ${exported.transcripts?.length ?? 0} transcripts).`);
   const exitCode = exported.ok === false && waited.exitCode === EXIT.done ? EXIT.failed : waited.exitCode;
-  return { result: { ...result, ok: exitCode === EXIT.done, exitCode, threadId, export: exported }, exitCode, human };
+  return { result: { ...receipt, ok: exitCode === EXIT.done, exitCode, export: exported }, exitCode, human };
 }
