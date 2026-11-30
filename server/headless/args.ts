@@ -82,7 +82,7 @@ const VERBS: Record<string, { options: ParseArgsOptionsConfig; positionals: numb
   whoami: { options: {}, positionals: 0 },
   use: { options: {}, positionals: 1 },
   servers: { options: {}, positionals: 0 },
-  status: { options: {}, positionals: 0 },
+  status: { options: { team: { type: "string" }, state: { type: "string" } }, positionals: 0 },
   "bots list": { options: {}, positionals: 0 },
   "bots get": { options: {}, positionals: 1 },
   "bots delete": { options: { ...SELECT, ...CAREFUL }, positionals: MANY },

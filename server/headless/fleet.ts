@@ -1,6 +1,6 @@
 // status, bots get|delete|pause|resume|stop, stop, threads and computers. Each change is the request the app makes, so
 // the server's own refusals stand: the MausBot bot is never deleted, and a busy bot or conversation answers "busy".
-import { EXIT, flag, HeadlessError, usageError } from "./args.ts";
+import { EXIT, flag, HeadlessError, oneOf, usageError } from "./args.ts";
 import { explain, type HeadlessClient } from "./client.ts";
 import type { VerbContext, VerbOutcome } from "./context.ts";
 import { shortId } from "./output.ts";
@@ -90,14 +90,22 @@ async function serverLabel(client: HeadlessClient): Promise<string> {
 }
 
 export async function statusVerb(ctx: VerbContext): Promise<VerbOutcome> {
+  const team = flag(ctx.flags, "team")?.trim();
+  const state = oneOf(flag(ctx.flags, "state"), "--state", ["all", "idle", "working", "paused", "failed", "waiting on you", "waiting on teammates"] as const, "all");
+  if (team === "") throw usageError("--team must name a team");
   const client = await ctx.client();
   const [bots, held, environment, session] = await Promise.all([
     readBots(client), pausedBots(client),
     client.json<Rec>("/.well-known/openmausbot/environment").catch(() => ({} as Rec)),
     client.json<Rec>("/api/auth/session").catch(() => null),
   ]);
-  const rows = bots.map((bot) => ({ id: bot.id, name: bot.name, team: bot.section ?? null, state: botState(bot, held), computer: botComputer(bot),
-    working: (bot.tasks ?? []).filter((task: Rec) => task.busy).length }));
+  if (held === null && (state === "idle" || state === "paused")) {
+    throw new HeadlessError("employee availability is unknown: paused status could not be read", EXIT.failed);
+  }
+  const rows = bots.map((bot) => ({ id: bot.id, name: bot.name, title: bot.title ?? null, team: bot.section ?? null, state: botState(bot, held), computer: botComputer(bot),
+    model: bot.modelSelection ? { instanceId: bot.modelSelection.instanceId, model: bot.modelSelection.model } : null,
+    working: (bot.tasks ?? []).filter((task: Rec) => task.busy).length }))
+    .filter((row) => (team === undefined || lower(row.team) === lower(team)) && (state === "all" || row.state === state));
   const counts: Record<string, number> = {};
   for (const row of rows) counts[row.state] = (counts[row.state] ?? 0) + 1;
   const who = session?.kind === "session" ? `signed in as "${session.label}"${session.scopes?.includes("admin") ? "" : " (chat only)"}`
@@ -112,8 +120,8 @@ export async function statusVerb(ctx: VerbContext): Promise<VerbOutcome> {
       `${environment.label ?? "MausBot"}${environment.version ? ` · MausBot ${environment.version}` : ""} · ${client.baseUrl} · ${who}`,
       "",
       ...(rows.length
-        ? table([["BOT", "STATE", "COMPUTER", "TEAM", "ID"], ...rows.map((row) => [row.name, row.state, row.computer, row.team ?? "—", shortId(row.id)])])
-        : ["No bots yet."]),
+        ? table([["BOT", "ROLE", "STATE", "COMPUTER", "TEAM", "ID"], ...rows.map((row) => [row.name, row.title ?? "—", row.state, row.computer, row.team ?? "—", shortId(row.id)])])
+        : [team !== undefined || state !== "all" ? "No matching employees." : "No bots yet."]),
       "",
       `${rows.length} bot${rows.length === 1 ? "" : "s"}${Object.keys(counts).length ? `: ${Object.entries(counts).map(([state, count]) => `${count} ${state}`).join(" · ")}` : ""}${held === null && rows.length ? " (paused bots show once you sign in with full control)" : ""}`,
     ],
