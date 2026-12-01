@@ -190,7 +190,11 @@ export async function newBot(ctx: VerbContext): Promise<VerbOutcome> {
   if (!name) throw usageError("--name is required (the new bot's name)");
   const team = (flag(ctx.flags, "team") ?? flag(ctx.flags, "section"))?.trim();
   const title = flag(ctx.flags, "title");
-  const result = await (await ctx.client()).tool("create_bot", { name, ...(title ? { title } : {}), ...(team ? { section: team } : {}), ...modelArgs(ctx, false) });
+  const description = flag(ctx.flags, "description");
+  const args = { name, ...(title !== undefined ? { title } : {}), ...(description !== undefined ? { description } : {}), ...(team ? { section: team } : {}), ...modelArgs(ctx, false) };
+  const preview = dryRun(ctx, "create_bot", args);
+  if (preview) return preview;
+  const result = await (await ctx.client()).tool("create_bot", args);
   return { result, exitCode: EXIT.done, human: [`Created ${result.bot.name}${team ? ` in team ${team}` : ""} (id ${result.bot.id}).`] };
 }
 
