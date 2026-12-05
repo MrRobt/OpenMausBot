@@ -233,10 +233,23 @@ export async function botsVerb(ctx: VerbContext): Promise<VerbOutcome> {
   if (ctx.verb === "bots get") {
     const wanted = ctx.positionals[0]?.trim();
     if (!wanted) throw usageError("name a bot", "openmausbot bots get NAME");
+    if (ctx.flags.live === true && ctx.flags.profile !== true) throw usageError("--live requires --profile");
     if (ctx.flags.profile === true) {
       const selected = bots.find((candidate) => candidate.id === wanted);
       if (!selected) throw new HeadlessError(`no employee with bot ID "${wanted}"`, EXIT.notFound, "registration profiles require an exact bot ID");
       const profile = { botId: selected.id, name: selected.name, title: selected.title ?? "", description: selected.description ?? "", team: selected.section ?? null };
+      if (ctx.flags.live === true) {
+        const [environment, held] = await Promise.all([
+          client.json<Rec>("/.well-known/openmausbot/environment"),
+          pausedBots(client),
+        ]);
+        if (typeof environment?.environmentId !== "string" || !environment.environmentId.trim())
+          throw new HeadlessError("employee environment identity unavailable", EXIT.failed);
+        const state = held === null ? "unknown" : botState(selected, held);
+        const jobsSupported = environment.capabilities?.jobs === true;
+        return { result: { ...profile, environmentId: environment.environmentId, state, jobsSupported },
+          exitCode: EXIT.done, human: [`${profile.name} (${profile.botId}) — ${state}`, `  environment  ${environment.environmentId}`, `  jobs supported  ${jobsSupported}`, "Live observation only; not enterprise membership or a dispatch reservation."] };
+      }
       return { result: profile, exitCode: EXIT.done, human: [`${profile.name} — ${profile.title || "no role title"}`, `  bot ID      ${profile.botId}`, `  team        ${profile.team ?? "—"}`, `  description ${profile.description}`, "Profile only; enterprise membership has not been registered."] };
     }
     const bot = findBot(bots, wanted);

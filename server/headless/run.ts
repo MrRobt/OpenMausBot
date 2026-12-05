@@ -244,6 +244,15 @@ export async function waitVerb(ctx: VerbContext): Promise<VerbOutcome> {
     throw error;
   }
   const threadId = waited.result.taskId;
+  if (out && since !== undefined && waited.result.state === "idle") {
+    const reason = "no turn ran for the requested job";
+    const { messages: _messages, ...jobResult } = waited.result;
+    const { result, human } = report({ result: jobResult, exitCode: EXIT.failed, reason }, threadId, {
+      since,
+      export: { ok: false, error: reason },
+    });
+    return { result, human, exitCode: EXIT.failed };
+  }
   const { result: receipt, human } = report(waited, threadId, {
     ...(watching.since !== undefined ? { since: watching.since } : {}),
   });

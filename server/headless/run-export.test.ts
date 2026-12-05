@@ -93,6 +93,23 @@ it("exports deliverables from an already-running job without sending it again", 
   expect(exports).toBe(1);
 });
 
+it("does not deliver an old reply when the requested asynchronous job never ran", async () => {
+  state = "idle";
+  refuseExport = false;
+  const out = join(dir, String(sequence++));
+  const stdout: string[] = [];
+  const code = await runHeadless(["wait", "--thread", "t1", "--since", "1000", "--export", out, "--json"], {
+    env: { OPENMAUSBOT_URL: origin },
+    io: { out: (text) => stdout.push(text), err: () => undefined, readStdin: async () => "" },
+  });
+  expect(code).toBe(1);
+  const result = JSON.parse(stdout.join("\n"));
+  expect(result).toMatchObject({ ok: false, exitCode: 1, state: "idle", threadId: "t1", since: 1000, export: { ok: false } });
+  expect(result.reply).toBeUndefined();
+  expect(sends).toBe(0);
+  expect(exports).toBe(0);
+});
+
 it.each([["completed", 1], ["needs-input", 3], ["failed", 1]] as const)(
   "reports collection failure for a %s job without dispatching another task",
   async (jobState, expectedCode) => {

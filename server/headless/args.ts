@@ -84,7 +84,7 @@ const VERBS: Record<string, { options: ParseArgsOptionsConfig; positionals: numb
   servers: { options: {}, positionals: 0 },
   status: { options: { team: { type: "string" }, state: { type: "string" } }, positionals: 0 },
   "bots list": { options: {}, positionals: 0 },
-  "bots get": { options: { profile: { type: "boolean" } }, positionals: 1 },
+  "bots get": { options: { profile: { type: "boolean" }, live: { type: "boolean" } }, positionals: 1 },
   "bots delete": { options: { ...SELECT, ...CAREFUL }, positionals: MANY },
   "bots pause": { options: { ...SELECT, "dry-run": { type: "boolean" } }, positionals: MANY },
   "bots resume": { options: { ...SELECT, "dry-run": { type: "boolean" } }, positionals: MANY },

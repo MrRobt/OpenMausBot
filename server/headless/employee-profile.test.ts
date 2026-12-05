@@ -14,7 +14,7 @@ const employees = [
 const server = createServer((req, res) => {
   requests.push(req.method + " " + req.url);
   const path = new URL(req.url ?? "/", "http://localhost").pathname;
-  const data = path === "/api/bots" ? { bots: employees } : path === "/api/paused" ? { heldBots: [] } : null;
+  const data = path === "/api/bots" ? { bots: employees } : path === "/api/paused" ? { heldBots: ["work-2"] } : path === "/.well-known/openmausbot/environment" ? { environmentId: "fixture-pc", capabilities: { jobs: true } } : null;
   res.writeHead(data ? 200 : 404, { "content-type": "application/json" });
   res.end(JSON.stringify(data ?? { error: "unexpected route" }));
 });
@@ -48,6 +48,19 @@ it("refuses name-based or missing identifiers in registration profile mode", asy
   expect((await get("Analyst", "--profile")).code).not.toBe(0);
   expect((await get("missing", "--profile")).code).not.toBe(0);
   expect((await get("Personal", "--profile")).code).not.toBe(0);
+});
+it("returns only the selected employee's live availability and environment", async () => {
+  const first = await get("work-1", "--profile", "--live");
+  expect(first.code).toBe(0);
+  expect(first.result).toEqual({
+    botId: "work-1", name: "Analyst", title: "Research", description: "Prepare reports", team: "Work",
+    environmentId: "fixture-pc", state: "idle", jobsSupported: true,
+  });
+  const second = await get("work-2", "--profile", "--live");
+  expect(second.code).toBe(0);
+  expect(second.result.state).toBe("paused");
+  expect((await get("Analyst", "--profile", "--live")).code).not.toBe(0);
+  expect((await get("work-1", "--live")).code).not.toBe(0);
 });
 it("preserves the existing full local inspection contract", async () => {
   const { code, result } = await get("work-1");
