@@ -1,12 +1,24 @@
-// The agents server on one turn of a conversation. Providers cache a prompt from its start, tool definitions first, so a
-// tool that came or went between two turns of one conversation would re-bill the whole conversation at the uncached
-// price: what the server lists comes from the conversation alone, and a turn that may not use a listed tool is told why
-// when it calls it.
+/**
+ * agents-turn.ts —— 决定「这一回合向 agents 服务器暴露哪些工具/能力」的规则层。
+ *
+ * <p><b>关键设计（理解全文的钥匙）：prompt 缓存稳定性优先。</b>
+ * 模型供应商会按 prompt 前缀缓存计费，而工具定义排在 prompt 最前面。
+ * 如果工具列表在两轮对话之间因"这一轮别人刚好没权限"而增删，整个对话都会按未缓存价重算。
+ * 所以本文件的约定是：
+ * <ul>
+ *   <li>发哪些工具，只看 <b>conversation 级事实</b>（谁、在哪个线程、是否群聊、主机能力开关），
+ *       这些事实只在用户改设置时变化，不会因"这一轮"而变；</li>
+ *   <li>某一轮"其实不该用某工具"时，<b>不删工具</b>，而是等它真调用时再给出拒绝文案
+ *       （见 {@link computerPickRefusal} / {@link roomSkillsRefusal}），
+ *       由 harness 凭 {@link AgentsTurn} 里的 bearer 校验。</li>
+ * </ul>
+ * 改这个文件前先想清楚：你的改动会不会让同一会话两轮之间的工具清单抖动？会，就是 bug。
+ */
 import { AGENTS_PROXY_ENV } from "./agents-bridge-switch.ts";
 import { roleToolEnv } from "./chief-level.ts";
 import { TOOLS_OFF_ENV } from "../shared/tool-groups.ts";
 
-/** The facts of a conversation that decide its agents tools. A settings change may change them; a turn never does. */
+/** 会话级（而非回合级）的事实：它们决定 agents 工具清单。用户改设置会变，单轮对话不会变。 */
 export interface AgentsConversation {
   threadId: string;
   bot: NonNullable<Parameters<typeof roleToolEnv>[0]> & { id: string; computer?: string; memoryEnabled?: boolean; xResearch?: boolean; toolsOff?: readonly string[] };
@@ -21,7 +33,7 @@ export interface AgentsConversation {
   host: { skillAuthoring: boolean; skillBurger?: boolean; sharedComputers: boolean; cloudHome: boolean; team: boolean; voiceNotes: boolean; x: boolean; research: boolean; imageGeneration: boolean; meetings?: boolean; appHosting?: boolean; localVm: boolean; board?: boolean };
 }
 
-/** What one turn may do. Its bearer carries this to the harness, which checks it on every call. */
+/** 回合级权限凭据：由服务端签发、随 bearer 交给 harness，harness 在每次工具调用时核验。 */
 export interface AgentsTurn {
   generation: string;
   depth: number;
@@ -31,8 +43,21 @@ export interface AgentsTurn {
   deliversSavedFiles?: boolean;
 }
 
+// 布尔 → "1"/"0"：环境变量只能是字符串，统一用 flag() 避免 true/false 字面量不一致。
 const flag = (on: boolean) => (on ? "1" : "0");
 
+/**
+ * 把"会话级事实 + 回合级权限"编码成一组环境变量，交给子进程里的 harness/agents 服务器。
+ *
+ * <p>设计注意：
+ * <ul>
+ *   <li>这里的环境变量**只依赖 conversation 与 turn**，确保同一会话多轮导出的值稳定；</li>
+ *   <li>{@code OMB_COMMS_TOKEN} 由 {@code bearer(turn)} 动态生成，把回合级权限绑定到令牌上；</li>
+ *   <li>{@code OMB_COMPUTER_SELECTION} 综合四个条件（非群聊、未关闭电脑、非团队共用电脑、非 bot 驱动），
+ *       决定是否允许"选择电脑"；</li>
+ *   <li>{@code OMB_X_RESEARCH} / {@code OMB_RESEARCH} 叠加了 bot 自身的 {@code xResearch} 开关。</li>
+ * </ul>
+ */
 export function agentsServerEnv(conversation: AgentsConversation, turn: AgentsTurn, bearer: (turn: AgentsTurn) => string, harnessUrl: string): Record<string, string> {
   const { bot, host } = conversation;
   return {
@@ -59,14 +84,19 @@ export function agentsServerEnv(conversation: AgentsConversation, turn: AgentsTu
   };
 }
 
-/** A conversation a bot opened, the Bot API's, or a routine's run: a fact of the conversation, so its tool list stays the same turn to turn. */
+/** 判断这个会话是否由"非人"发起（Bot 自己开线程 / Bot API / 定时任务）：这类会话没有"人选电脑"的回合。 */
 export function botDrivenConversation(task: { openedBy?: unknown; botApi?: boolean; routineRunId?: string } | undefined): boolean {
   return Boolean(task && (task.openedBy || task.botApi || task.routineRunId));
 }
 
-/** What started a direct turn, in the words a refusal uses. */
+/** 这一回合的发起来源；拒绝文案会按它区分措辞（如"这是定时任务"而不是"这是你发的消息"）。 */
 export type TurnKind = "person" | "routine" | "webhook" | "api" | "handoff" | "continuation";
 
+/**
+ * 从 turn 的多个可选标记推断发起来源。
+ * 判断顺序即优先级：webhook/api > 自动化(routine) > 委派(handoff) > 续跑(continuation) > person。
+ * 注意：自动化来源只要不是 webhook/api 且非空，都算 routine。
+ */
 export function directTurnKind(turn: {
   automationSource?: string; commsDepth?: number; coordination?: unknown; peerAsk?: unknown;
   cardContinuation?: boolean; computerSelectionContinuation?: boolean; unattended?: boolean; compactOnly?: boolean;
@@ -100,8 +130,18 @@ export function roomSkillsRefusal(handoff: boolean): string {
   return `In a room, only the first bot answering a person's message, and a bot it @mentions in that answer, can list or write skills. ${handoff ? THIS_TURN.handoff : "This turn is a follow-up"}, so carry on without changing skills.`;
 }
 
-/** Who may still list and write skills on one person's message in a room: the first bot answering it (hop 0), once, and each
- * bot that answer @mentions, once each, on its first turn however the chain reaches it. A bot only a later answer mentions never may. */
+/**
+ * 哪些 bot 还能改技能（room 场景的"技能写权限"分配）。
+ *
+ * <p>这里实现了一条产品规则：在群聊里，只有"首次回答某人消息的那个 bot"（hop=0，且只给一次）
+ * 以及它在回答里 @mention 的 bot（每个只给一次）可以 list/write 技能。详见下列函数：
+ * <ul>
+ *   <li>{@link roomTurnMayWriteSkills}：查这个 bot 当前这一跳是否仍有写权限；</li>
+ *   <li>{@link roomSkillsTurn}：把"是否能写/是否要分享/是否要占用 claim"一次算清；</li>
+ *   <li>{@link handRoomSkills}：首次回答 @mention 他人时发 share，并返回一个撤销函数（回答结束后收回未用份额）；</li>
+ *   <li>{@link takeRoomSkills}：回合真正开始时消费份额；未成功执行则归还，避免永久占用。</li>
+ * </ul>
+ */
 export interface RoomSkillsClaim {
   claimed: boolean;
   mentioned?: Set<string>;
