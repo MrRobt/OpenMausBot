@@ -33,7 +33,7 @@ import type { DirectSendInput, DirectSendReceipt } from "../direct-send.ts";
 import { cancelSteeredMessage, holdSteeredQueue, queuedSteerSender, queuedSteeredMessage, restoreHeldSteeredQueue, settleHeldSteeredQueue } from "../steer-queue.ts";
 import { routeRunOwners, type Actor, type RouteRunOwners } from "../host/run-owner.ts";
 import type { BotRecord, GroupRecord, Message, Store } from "../store.ts";
-import { extractSteerImages } from "../turn-images.ts";
+import { DJS_VISION_PREFIX, extractSteerImages, requiredGoalVision } from "../turn-images.ts";
 import { followupFacts, helperFollowup, helperFollowupBody, mayFollowUp } from "../helper-followup.ts";
 import type { UsageTrigger } from "../usage-ledger.ts";
 import { forgetSendingSession, noteSendingSession } from "../sending-sessions.ts";
@@ -301,6 +301,26 @@ export function createBotMessageRoutes(deps: BotMessageRouteDeps): RouteHandler 
       const refused = directSendRefusal(bot.id, threadId);
       if (refused) return json(res, refused.status, refused.body);
       const alreadySent = Boolean(sendId && (store.messagesFor(threadId).some((message) => message.sendId === sendId) || queuedSteeredMessage(bot.id, threadId, sendId)));
+      // A djs-go exact-message visual contract must not silently become text.
+      // Existing authorization, idempotency and attachment ownership remain authoritative.
+      if (!alreadySent && typed.includes(DJS_VISION_PREFIX)) {
+        if (guarded || pressed || fromAnApp || pointing || pageOpen || body.replyToId || followUp ||
+            !store.taskByThread(bot.id, threadId) || threadBusy(bot.id, threadId) ||
+            botAtThreadCapacity(bot.id) || parksBehindCoordination(bot.id, threadId) || activeGroupTurnForBot(bot.id) ||
+            waitsOnCard(store.activePath(threadId))) {
+          return json(res, 409, { error: "Required Goal image needs a free direct task", code: "goal_vision_busy" });
+        }
+        const selection = turnSelection(bot.id, threadId) ?? bot.modelSelection;
+        try {
+          requiredGoalVision(typed, registry.get(selection.instanceId)?.adapter.capabilities.nativeImageInput === true);
+        } catch (error) {
+          const failure = error as {status?:number; message?:string};
+          return json(res, failure.status === 413 ? 413 : 422, {
+            error: failure.status === 422 || failure.status === 413 ? failure.message : "Required Goal image could not be verified",
+            code: "goal_vision_invalid"
+          });
+        }
+      }
       if (answerNever && !alreadySent && waitsOnCard(store.activePath(threadId))) return json(res, 409, CARD_WAITING_BODY);
       const appSent = fromAnApp ? prepareAppMessage(store, threadId, body.appMessage) : null;
       if (appSent && !appSent.ok) return json(res, appSent.status, { error: appSent.error });

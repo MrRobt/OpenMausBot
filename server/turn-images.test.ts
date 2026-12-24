@@ -1,11 +1,12 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { chatUserContent } from "./drivers/chat-images.ts";
-import { extractReplayImages, extractSteerImages, extractTurnImages, nativeClips, REPLAYED_IMAGE_NOTE, turnMedia, videoFramesWithin } from "./turn-images.ts";
+import { extractReplayImages, extractSteerImages, extractTurnImages, requiredGoalVision, nativeClips, REPLAYED_IMAGE_NOTE, turnMedia, videoFramesWithin } from "./turn-images.ts";
 import { videoFrameImages } from "./turn-video.ts";
 
 vi.mock("./turn-video.ts", async (original) => {
@@ -67,6 +68,41 @@ describe("turn image admission", () => {
       { path: jpg, mime: "image/jpeg", bytes: 9 },
     ]);
     expect(result.text).toContain(root);
+  });
+
+  it("admits the djs-go Goal contract attachment only on its own paragraph", () => {
+    const root = store();
+    const path = image(root, 0, ".png", 7);
+    const contract = "Goal: Synthetic image inspection\nWork item: Prepare report\nAcceptance: Identify the four colored rectangles from left to right. Return ONLY a JSON array of lowercase English color names. Do not use any tools.";
+    const tag = `<attached-image path="${path}" name="sample.png" />`;
+    expect(extractTurnImages(contract + " " + tag, { attachmentsDir: root }).images).toEqual([]);
+    const source = contract + "\n\n" + tag;
+    const result = extractTurnImages(source, { attachmentsDir: root });
+    expect(result.images).toEqual([{ path, mime: "image/png", bytes: 7 }]);
+    expect(result.text).toBe(source.replace("<attached-image", "<attached-file"));
+    expect(extractTurnImages(contract + "\n\n```xml\n" + tag + "\n```", { attachmentsDir: root }).images).toEqual([]);
+  });
+
+  it("fails closed for a required Goal image with missing bytes, incorrect digest, or non-vision engine", () => {
+    const root = store(), path = image(root,0);
+    const png = Buffer.from([137,80,78,71,13,10,26,10,1]);
+    writeFileSync(path,png);
+    const hash = createHash("sha256").update(png).digest("hex");
+    const tag = `<attached-image path="${path}" name="sample.png" />`;
+    const message = "Goal: inspect\n\nDJS-VISION-PNG-SHA256: "+hash+"\n\n"+tag;
+    const options = {attachmentsDir:root};
+    expect(() => requiredGoalVision("ordinary text",false,options)).not.toThrow();
+    expect(() => requiredGoalVision(message,true,options)).not.toThrow();
+    expect(() => requiredGoalVision(message,false,options)).toThrow("no native image");
+    expect(() => requiredGoalVision(message.replace(hash,"f".repeat(64)),true,options)).toThrow("digest");
+    expect(() => requiredGoalVision(message.replace("\n\n"+tag," "+tag),true,options)).toThrow("malformed");
+    const outside = image(store("-outside"),0);
+    writeFileSync(outside,png);
+    expect(() => requiredGoalVision(message.replace(path,outside),true,options)).toThrow("unavailable");
+    writeFileSync(path,Buffer.from("not a PNG"));
+    expect(() => requiredGoalVision(message,true,options)).toThrow("format mismatch");
+    rmSync(path);
+    expect(() => requiredGoalVision(message,true,options)).toThrow("unavailable");
   });
 
   it("emits the admitted path while preserving the encoded display name", () => {
